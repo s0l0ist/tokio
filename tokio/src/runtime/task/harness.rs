@@ -211,12 +211,16 @@ where
                 let header_ptr = self.header_ptr();
                 let waker_ref = waker_ref::<S>(&header_ptr);
                 let cx = Context::from_waker(&waker_ref);
+                let fair = super::fair::PollGuard::enter(self.header());
                 let res = poll_future(self.core(), cx);
+                let mlfq_start = fair.exit_poll();
 
                 if res == Poll::Ready(()) {
                     // The future completed. Move on to complete the task.
                     return PollFuture::Complete;
                 }
+
+                super::fair::on_pending(self.header(), &self.core().scheduler, mlfq_start);
 
                 let transition_res = self.state().transition_to_idle();
                 if let TransitionToIdle::Cancelled = transition_res {

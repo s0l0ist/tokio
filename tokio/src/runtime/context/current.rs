@@ -3,6 +3,7 @@ use super::{Context, CONTEXT};
 use crate::runtime::{scheduler, TryCurrentError};
 use crate::util::markers::SyncNotSend;
 
+use crate::loom::preempt::defer::{self, OptionalDeferGuard};
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 
@@ -14,6 +15,9 @@ pub(crate) struct SetCurrentGuard {
 
     // The depth for this guard
     depth: usize,
+
+    // Defer hard preemption while a nested `Handle::enter()` guard is active.
+    _defer: OptionalDeferGuard,
 
     // Don't let the type move across threads.
     _p: PhantomData<SyncNotSend>,
@@ -31,7 +35,9 @@ pub(super) struct HandleCell {
 ///
 /// [`Handle`]: crate::runtime::scheduler::Handle
 pub(crate) fn try_set_current(handle: &scheduler::Handle) -> Option<SetCurrentGuard> {
-    CONTEXT.try_with(|ctx| ctx.set_current(handle)).ok()
+    CONTEXT
+        .try_with(|ctx| ctx.set_current_inner(handle, true))
+        .ok()
 }
 
 pub(crate) fn with_current<F, R>(f: F) -> Result<R, TryCurrentError>
@@ -47,6 +53,20 @@ where
 
 impl Context {
     pub(super) fn set_current(&self, handle: &scheduler::Handle) -> SetCurrentGuard {
+        self.set_current_inner(handle, false)
+    }
+
+    fn set_current_inner(
+        &self,
+        handle: &scheduler::Handle,
+        defer_if_active: bool,
+    ) -> SetCurrentGuard {
+        #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+        let should_defer = defer_if_active && self.preempt.is_active();
+        #[cfg(not(all(tokio_unstable, feature = "preempt-hard", not(loom))))]
+        let should_defer = defer_if_active;
+        let defer = defer::optional_guard(should_defer);
+
         let old_handle = self.current.handle.borrow_mut().replace(handle.clone());
         let depth = self.current.depth.get();
 
@@ -58,6 +78,7 @@ impl Context {
         SetCurrentGuard {
             prev: old_handle,
             depth,
+            _defer: defer,
             _p: PhantomData,
         }
     }

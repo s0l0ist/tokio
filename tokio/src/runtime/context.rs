@@ -26,6 +26,26 @@ cfg_rt! {
     cfg_taskdump! {
         use crate::runtime::task::trace;
     }
+
+    cfg_preempt! {
+        mod preempt;
+        pub(crate) use self::preempt::{
+            budget_and_preempt, clear_preempt_hint, defer_outer_tls, on_preempt_progress,
+            set_preempt_hint, with_active_preempt,
+        };
+    }
+
+    cfg_preempt_hard! {
+        pub(crate) use self::preempt::{
+            restore_task_tls, save_and_reset_task_tls, SavedTokioTaskTls,
+        };
+    }
+
+    cfg_preempt_fair! {
+        pub(super) use self::preempt::{
+            current_task_group, has_current_task_group, set_current_task_group,
+        };
+    }
 }
 
 cfg_rt_multi_thread! {
@@ -77,6 +97,12 @@ struct Context {
         )
     ))]
     trace: trace::Context,
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    preempt: preempt::PreemptTls,
+
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    current_task_group: Cell<Option<*const crate::runtime::task_group::TaskGroupInner>>,
 }
 
 tokio_thread_local! {
@@ -123,6 +149,12 @@ tokio_thread_local! {
                 )
             ))]
             trace: trace::Context::new(),
+
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            preempt: preempt::PreemptTls::new(),
+
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            current_task_group: Cell::new(None),
         }
     }
 }
@@ -146,14 +178,14 @@ cfg_rt! {
 
     pub(crate) fn thread_id() -> Result<ThreadId, AccessError> {
         CONTEXT.try_with(|ctx| {
-            match ctx.thread_id.get() {
-                Some(id) => id,
-                None => {
+            ctx.thread_id.get().unwrap_or_else(|| {
+                let _defer = crate::loom::preempt::defer::guard();
+                ctx.thread_id.get().unwrap_or_else(|| {
                     let id = ThreadId::next();
                     ctx.thread_id.set(Some(id));
                     id
-                }
-            }
+                })
+            })
         })
     }
 

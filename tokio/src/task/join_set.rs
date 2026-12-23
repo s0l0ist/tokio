@@ -14,6 +14,10 @@ use crate::task::Id;
 use crate::task::{unconstrained, AbortHandle, JoinError, JoinHandle, LocalSet};
 use crate::util::IdleNotifiedSet;
 
+cfg_preempt_fair! {
+    mod fair;
+}
+
 /// A collection of tasks spawned on a Tokio runtime.
 ///
 /// A `JoinSet` can be used to await the completion of some or all of the tasks

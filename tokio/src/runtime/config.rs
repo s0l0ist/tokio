@@ -66,4 +66,8 @@ pub(crate) struct Config {
     /// from polling the I/O driver to polling its own tasks (requires
     /// `tokio_unstable`).
     pub(crate) enable_eager_driver_handoff: bool,
+
+    /// Runtime task preemption configuration.
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    pub(crate) preemption: Option<crate::runtime::PreemptionConfig>,
 }

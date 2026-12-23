@@ -3,6 +3,10 @@ use crate::runtime::{Config, MetricsBatch, WorkerMetrics};
 
 use std::time::{Duration, Instant};
 
+cfg_preempt! {
+    mod preempt;
+}
+
 /// Per-worker statistics. This is used for both tuning the scheduler and
 /// reporting runtime-level metrics/stats.
 pub(crate) struct Stats {

@@ -57,6 +57,15 @@ pub(crate) struct MetricsBatch {
 
     #[cfg(all(tokio_unstable, feature = "schedule-latency"))]
     schedule_latencies: Option<HistogramBatch>,
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    /// Number of task poll slices that completed after receiving a soft
+    /// preemption signal.
+    soft_preempt_count: u64,
+
+    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+    /// Number of times a task was suspended mid-poll via hard preemption.
+    hard_preempt_count: u64,
 }
 
 cfg_unstable_metrics! {
@@ -122,6 +131,10 @@ impl MetricsBatch {
                     poll_timer,
                     #[cfg(all(tokio_unstable, feature = "schedule-latency"))]
                     schedule_latencies,
+                    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+                    soft_preempt_count: 0,
+                    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+                    hard_preempt_count: 0,
                 }
             }
         }
@@ -175,6 +188,16 @@ impl MetricsBatch {
                     let dst = worker.schedule_latency_histogram.as_ref().unwrap();
                     schedule_latencies.submit(dst);
                 }
+
+                #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+                worker
+                    .soft_preempt_count
+                    .store(self.soft_preempt_count, Relaxed);
+
+                #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+                worker
+                    .hard_preempt_count
+                    .store(self.hard_preempt_count, Relaxed);
             }
         }
     }
@@ -308,6 +331,16 @@ impl MetricsBatch {
                 self.local_schedule_count += 1;
             }
         }
+    }
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    pub(crate) fn inc_soft_preempt_count(&mut self) {
+        self.soft_preempt_count += 1;
+    }
+
+    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+    pub(crate) fn inc_hard_preempt_count(&mut self) {
+        self.hard_preempt_count += 1;
     }
 }
 

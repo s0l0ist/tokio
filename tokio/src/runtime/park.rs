@@ -325,6 +325,9 @@ pub(crate) struct CachedParkThread {
     // own parker instead.
     #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
     park: ParkThread,
+    // Defer hard preemption so another task on this worker cannot collide on
+    // the shared thread-local parker.
+    _defer: crate::loom::preempt::defer::DeferGuard,
     _anchor: PhantomData<Rc<()>>,
 }
 
@@ -337,6 +340,7 @@ impl CachedParkThread {
         CachedParkThread {
             #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
             park: ParkThread::new(),
+            _defer: crate::loom::preempt::defer::guard(),
             _anchor: PhantomData,
         }
     }

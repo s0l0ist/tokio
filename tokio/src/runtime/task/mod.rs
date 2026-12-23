@@ -182,6 +182,15 @@ mod core;
 use self::core::Cell;
 use self::core::Header;
 
+cfg_preempt_fair! {
+    pub(super) mod fair;
+}
+
+cfg_not_preempt_fair! {
+    #[path = "fair_mock.rs"]
+    pub(super) mod fair;
+}
+
 mod error;
 pub use self::error::JoinError;
 
@@ -326,6 +335,14 @@ pub(crate) trait Schedule: Sync + Sized + 'static {
     /// Polling the task resulted in a panic. Should the runtime shutdown?
     fn unhandled_panic(&self) {
         // By default, do nothing. This maintains the 1.0 behavior.
+    }
+
+    /// Poll duration threshold below which a previously CPU-bound task decays
+    /// its sticky MLFQ score back toward ready/interactive scheduling
+    /// (self-calibrated from the runtime's recent preempted slice duration).
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    fn fast_poll_threshold(&self) -> Duration {
+        Duration::ZERO
     }
 }
 

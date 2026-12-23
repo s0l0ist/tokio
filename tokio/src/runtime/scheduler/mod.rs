@@ -5,6 +5,10 @@ cfg_rt! {
     mod defer;
     use defer::Defer;
 
+    cfg_preempt! {
+        mod preempt;
+    }
+
     pub(crate) mod inject;
     pub(crate) use inject::Inject;
 

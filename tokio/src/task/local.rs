@@ -1,5 +1,6 @@
 //! Runs `!Send` futures on the current thread.
-use crate::loom::cell::UnsafeCell;
+use crate::loom::preempt::cell::ExclusiveCell;
+use crate::loom::preempt::defer::{self, DeferGuard};
 use crate::loom::sync::{Arc, Mutex};
 use crate::runtime;
 use crate::runtime::task::{
@@ -268,7 +269,7 @@ struct LocalState {
     owner: ThreadId,
 
     /// Local run queue sender and receiver.
-    local_queue: UnsafeCell<VecDeque<task::Notified<Arc<Shared>>>>,
+    local_queue: ExclusiveCell<VecDeque<task::Notified<Arc<Shared>>>>,
 
     /// Collection of all active tasks spawned onto this executor.
     owned: LocalOwnedTasks<Arc<Shared>>,
@@ -297,13 +298,15 @@ impl LocalData {
     /// Should be called except when we call `LocalSet::enter`.
     /// Especially when we poll a `LocalSet`.
     #[must_use = "dropping this guard will reset the entered state"]
-    fn enter(&self, ctx: Rc<Context>) -> LocalDataEnterGuard<'_> {
-        let ctx = self.ctx.replace(Some(ctx));
+    fn enter(&self, ctx: &Rc<Context>) -> LocalDataEnterGuard<'_> {
+        let defer = defer::guard();
+        let ctx = self.ctx.replace(Some(ctx.clone()));
         let wake_on_schedule = self.wake_on_schedule.replace(false);
         LocalDataEnterGuard {
             local_data_ref: self,
             ctx,
             wake_on_schedule,
+            _defer: defer,
         }
     }
 }
@@ -313,6 +316,7 @@ struct LocalDataEnterGuard<'a> {
     local_data_ref: &'a LocalData,
     ctx: Option<Rc<Context>>,
     wake_on_schedule: bool,
+    _defer: DeferGuard,
 }
 
 impl<'a> Drop for LocalDataEnterGuard<'a> {
@@ -475,6 +479,8 @@ pub struct LocalEnterGuard {
     /// When we enter it, the value `wake_on_schedule` is set. In this case
     /// `spawn_local` refers the context, whereas it is not being polled now.
     wake_on_schedule: bool,
+
+    _defer: DeferGuard,
 }
 
 impl Drop for LocalEnterGuard {
@@ -509,7 +515,7 @@ impl LocalSet {
                     local_state: LocalState {
                         owner,
                         owned: LocalOwnedTasks::new(),
-                        local_queue: UnsafeCell::new(VecDeque::with_capacity(INITIAL_CAPACITY)),
+                        local_queue: ExclusiveCell::new(VecDeque::with_capacity(INITIAL_CAPACITY)),
                     },
                     queue: Mutex::new(Some(VecDeque::with_capacity(INITIAL_CAPACITY))),
                     waker: AtomicWaker::new(),
@@ -529,6 +535,8 @@ impl LocalSet {
     ///
     /// [`spawn_local`]: fn@crate::task::spawn_local
     pub fn enter(&self) -> LocalEnterGuard {
+        let defer = defer::guard();
+
         CURRENT.with(
             |LocalData {
                  ctx,
@@ -540,6 +548,7 @@ impl LocalSet {
                 LocalEnterGuard {
                     ctx,
                     wake_on_schedule,
+                    _defer: defer,
                 }
             },
         )
@@ -771,6 +780,11 @@ impl LocalSet {
                 // until something else wakes a task in the local set.
                 None => return false,
             }
+
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            if crate::task::coop::should_preempt() {
+                return true;
+            }
         }
 
         true
@@ -818,7 +832,7 @@ impl LocalSet {
 
     fn with<T>(&self, f: impl FnOnce() -> T) -> T {
         CURRENT.with(|local_data| {
-            let _guard = local_data.enter(self.context.clone());
+            let _guard = local_data.enter(&self.context);
             f()
         })
     }
@@ -829,7 +843,7 @@ impl LocalSet {
         let mut f = Some(f);
 
         let res = CURRENT.try_with(|local_data| {
-            let _guard = local_data.enter(self.context.clone());
+            let _guard = local_data.enter(&self.context);
             (f.take().unwrap())()
         });
 

@@ -193,6 +193,10 @@ pub(crate) struct Header {
 
     /// The last time this task was scheduled. Used to measure schedule latency.
     pub(super) scheduled_at: UnsafeCell<ScheduleLatencyInstant>,
+
+    /// Optional fair-scheduling metadata (`TaskGroupSlot` + sticky `MlfqScore`;
+    /// zero-sized when `feature = "preempt-fair"` is disabled).
+    pub(super) fair: super::fair::HeaderFair,
 }
 
 unsafe impl Send for Header {}
@@ -250,6 +254,7 @@ impl<T: Future, S: Schedule> Cell<T, S> {
                 #[cfg(all(tokio_unstable, feature = "tracing"))]
                 tracing_id,
                 scheduled_at: UnsafeCell::new(ScheduleLatencyInstant::new(None)),
+                fair: super::fair::HeaderFair::new(),
             }
         }
 

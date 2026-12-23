@@ -176,6 +176,18 @@ impl<T: 'static> LocalKey<T> {
         }
     }
 
+    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+    fn scope_inner<F, R>(&'static self, slot: &mut Option<T>, f: F) -> Result<R, ScopeInnerErr>
+    where
+        F: FnOnce() -> R,
+    {
+        preempt::tls::ScopeStack::try_scope_ref_cell(&self.inner, slot, f).map_err(|err| match err {
+            preempt::tls::LocalScopeError::BorrowError => ScopeInnerErr::BorrowError,
+            _ => ScopeInnerErr::AccessError,
+        })
+    }
+
+    #[cfg(not(all(tokio_unstable, feature = "preempt-hard", not(loom))))]
     fn scope_inner<F, R>(&'static self, slot: &mut Option<T>, f: F) -> Result<R, ScopeInnerErr>
     where
         F: FnOnce() -> R,

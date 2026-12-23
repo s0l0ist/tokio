@@ -17,6 +17,11 @@ mod symbol;
 mod trace_impl;
 mod tree;
 
+cfg_preempt_hard! {
+    mod preempt;
+    pub(crate) use self::preempt::SavedTrace;
+}
+
 use symbol::Symbol;
 use tree::Tree;
 
@@ -123,6 +128,10 @@ impl Context {
         let mut ret = None;
 
         let inner = |context: &Context| {
+            if context.trace_leaf_fn.get().is_none() {
+                return;
+            }
+            let _defer = crate::loom::preempt::defer::guard();
             if let Some(mut trace_leaf_fn) = context.trace_leaf_fn.replace(None) {
                 let _restore = defer(move || {
                     context.trace_leaf_fn.set(Some(trace_leaf_fn));

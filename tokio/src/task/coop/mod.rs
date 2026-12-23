@@ -91,6 +91,18 @@ cfg_rt! {
 
 use crate::runtime::context;
 
+cfg_preempt! {
+    mod preempt;
+    pub(crate) use self::preempt::{should_preempt, was_preempted};
+    #[cfg(feature = "rt-multi-thread")]
+    pub(crate) use self::preempt::BurstBudget;
+}
+
+cfg_not_preempt! {
+    mod preempt_mock;
+    use self::preempt_mock as preempt;
+}
+
 /// Opaque type tracking the amount of "work" a task may still do before
 /// yielding back to the scheduler.
 #[derive(Debug, Copy, Clone)]
@@ -223,7 +235,7 @@ fn with_budget<R>(budget: Budget, f: impl FnOnce() -> R) -> R {
 pub fn has_budget_remaining() -> bool {
     // If the current budget cannot be accessed due to the thread-local being
     // shutdown, then we assume there is budget remaining.
-    context::budget(|cell| cell.get().has_remaining()).unwrap_or(true)
+    preempt::has_budget_remaining()
 }
 
 cfg_rt_multi_thread! {
@@ -271,6 +283,9 @@ cfg_coop! {
         /// progress. This prevents the task budget from being restored to the value
         /// it had prior to obtaining this instance when it is dropped.
         pub fn made_progress(&self) {
+            if !self.0.get().is_unconstrained() {
+                preempt::on_progress();
+            }
             self.0.set(Budget::unconstrained());
         }
     }
@@ -341,8 +356,21 @@ cfg_coop! {
     /// ```
     #[inline]
     pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<RestoreOnPending> {
-        context::budget(|cell| {
+        preempt::with_budget_and_preempt(|cell, view| {
             let mut budget = cell.get();
+
+            if !budget.has_remaining() {
+                register_waker(cx);
+                return Poll::Pending;
+            }
+
+            if !budget.is_unconstrained() && view.should_yield_after_progress() {
+                // Wake directly so the task harness invokes `Schedule::yield_now`
+                // while soft preemption is still latched, routing the task into
+                // the scheduler's demoted queue without going through `defer`.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
 
             let decrement = budget.decrement();
 

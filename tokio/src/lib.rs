@@ -360,6 +360,14 @@
 //! - `schedule-latency`: Allows measurement of task scheduling latencies.
 //! - `io-uring`: Enables `io-uring` (Linux only).
 //! - `taskdump`: Enables `taskdump` (Linux only).
+//! - `preempt`: Enables cooperative (soft) runtime preemption support (implies
+//!   `rt`). Note that the MSRV may increase according to the `preempt` release
+//!   in use.
+//! - `preempt-hard`: Enables OS asynchronous (hard) runtime preemption (implies
+//!   `preempt`; Apple `aarch64`, and Linux, Android, FreeBSD, and Windows on
+//!   `aarch64` and `x86_64`).
+//! - `preempt-fair`: Enables weighted fair scheduling (`TaskGroup` WFQ + sticky
+//!   MLFQ; implies `preempt`).
 //!
 //! Likewise, this flag enables access to unstable APIs.
 //!
@@ -569,6 +577,28 @@ linux, on `aarch64`, `x86`, `x86_64` and `s390x`."
     not(all(target_pointer_width = "64", target_has_atomic = "64"))
 ))]
 compile_error!("The `schedule-latency` feature is only currently supported on 64-bit targets.");
+
+#[cfg(all(
+    tokio_unstable,
+    feature = "preempt-hard",
+    not(loom),
+    not(any(
+        all(target_vendor = "apple", target_arch = "aarch64"),
+        all(
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                windows
+            ),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))
+))]
+compile_error!(
+    "The `preempt-hard` feature is only currently supported on \
+Apple `aarch64`, and Linux, Android, FreeBSD, and Windows on `aarch64` and `x86_64`."
+);
 
 // Includes re-exports used by macros.
 //

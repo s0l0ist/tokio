@@ -125,6 +125,11 @@ impl Unparker {
     pub(crate) fn unpark(&self, driver: &driver::Handle) {
         self.inner.unpark(driver);
     }
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    pub(super) fn is_driver_parked(&self) -> bool {
+        self.inner.shared.driver.is_locked()
+    }
 }
 
 impl Inner {

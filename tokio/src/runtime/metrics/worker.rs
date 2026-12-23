@@ -69,6 +69,25 @@ pub(crate) struct WorkerMetrics {
     #[cfg(all(tokio_unstable, feature = "schedule-latency"))]
     /// If `Some`, tracks the number of times tasks were scheduled by duration range.
     pub(super) schedule_latency_histogram: Option<Histogram>,
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    /// Number of task poll slices on this worker that completed after receiving
+    /// a soft preemption signal.
+    pub(super) soft_preempt_count: MetricAtomicU64,
+
+    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+    /// Number of times this worker suspended a task mid-poll via hard
+    /// preemption.
+    pub(super) hard_preempt_count: MetricAtomicU64,
+
+    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+    /// Number of hard-suspended tasks currently pinned to this worker.
+    pub(super) suspended_queue_depth: MetricAtomicUsize,
+
+    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+    /// Number of polls on this worker that fell back from hard to inline soft
+    /// preemption because detached-stack allocation failed.
+    pub(super) hard_preempt_fallback_count: MetricAtomicU64,
 }
 
 impl WorkerMetrics {

@@ -23,6 +23,10 @@ impl Defer {
         }
 
         deferred.push(waker.clone());
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        if deferred.len() == 1 {
+            crate::runtime::context::set_preempt_hint(crate::runtime::preempt::HINT_DEFERRED);
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -30,7 +34,17 @@ impl Defer {
     }
 
     pub(crate) fn wake(&self) {
-        while let Some(waker) = self.deferred.borrow_mut().pop() {
+        while let Some(waker) = {
+            let mut deferred = self.deferred.borrow_mut();
+            let waker = deferred.pop();
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            if waker.is_some() && deferred.is_empty() {
+                crate::runtime::context::clear_preempt_hint(
+                    crate::runtime::preempt::HINT_DEFERRED,
+                );
+            }
+            waker
+        } {
             waker.wake();
         }
     }
@@ -38,6 +52,11 @@ impl Defer {
     #[cfg(all(tokio_unstable, feature = "taskdump"))]
     pub(crate) fn take_deferred(&self) -> Vec<Waker> {
         let mut deferred = self.deferred.borrow_mut();
-        std::mem::take(&mut *deferred)
+        let wakers = std::mem::take(&mut *deferred);
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        if !wakers.is_empty() {
+            crate::runtime::context::clear_preempt_hint(crate::runtime::preempt::HINT_DEFERRED);
+        }
+        wakers
     }
 }

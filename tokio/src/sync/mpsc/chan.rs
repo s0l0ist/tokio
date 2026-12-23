@@ -244,8 +244,13 @@ impl<T, S> Drop for Tx<T, S> {
             return;
         }
 
-        // Close the list, which sends a `Close` message
-        self.inner.tx.close();
+        // Prevent suspending mid-close while a sibling task in `try_recv` could
+        // park on `Busy`.
+        {
+            let _defer = crate::loom::preempt::defer::guard();
+            // Close the list, which sends a `Close` message
+            self.inner.tx.close();
+        }
 
         // Notify the receiver
         self.wake_rx();
@@ -549,8 +554,13 @@ impl<T, S: Semaphore> Drop for Rx<T, S> {
 
 impl<T, S> Chan<T, S> {
     fn send(&self, value: T) {
-        // Push the value
-        self.tx.push(value);
+        // Prevent suspending mid-push while a sibling task in `try_recv` could
+        // park on `Busy`.
+        {
+            let _defer = crate::loom::preempt::defer::guard();
+            // Push the value
+            self.tx.push(value);
+        }
 
         // Notify the rx task
         self.rx_waker.wake();

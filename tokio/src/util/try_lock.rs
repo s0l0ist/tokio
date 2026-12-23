@@ -57,6 +57,11 @@ impl<T> TryLock<T> {
             _p: PhantomData,
         })
     }
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.locked.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl<T> Deref for LockGuard<'_, T> {

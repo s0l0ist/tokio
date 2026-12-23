@@ -9,6 +9,8 @@ use std::time::Duration;
 
 impl Handle {
     pub(super) fn trace_core(&self, mut core: Box<Core>) -> Box<Core> {
+        let _exempt = crate::loom::preempt::slot::exempt_guard();
+
         core.is_traced = false;
 
         if core.is_shutdown {
@@ -36,6 +38,7 @@ impl Handle {
         let owned = &self.shared.owned;
         let mut local = self.shared.steal_all();
         let injection = &self.shared.inject;
+        self.shared.preempt.drain_demoted_into(injection);
 
         let traces = trace_multi_thread(owned, &mut local, injection)
             .into_iter()

@@ -62,7 +62,7 @@ impl MultiThread {
         config: Config,
         timer_flavor: TimerFlavor,
         name: Option<String>,
-    ) -> (MultiThread, Arc<Handle>, Launch) {
+    ) -> std::io::Result<(MultiThread, Arc<Handle>, Launch)> {
         let parker = Parker::new(driver);
         let (handle, launch) = worker::create(
             size,
@@ -73,9 +73,9 @@ impl MultiThread {
             config,
             timer_flavor,
             name,
-        );
+        )?;
 
-        (MultiThread, handle, launch)
+        Ok((MultiThread, handle, launch))
     }
 
     /// Blocks the current thread waiting for the future to complete.

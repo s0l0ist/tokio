@@ -89,6 +89,16 @@ io-uring = ["dep:io-uring", "libc", "mio/os-poll", "mio/os-ext", "dep:slab"]
 taskdump = ["dep:backtrace"]
 # Unstable feature. Requires `--cfg tokio_unstable` to enable.
 schedule-latency = []
+# Unstable feature. Requires `--cfg tokio_unstable` to enable.
+# Cooperative (soft) runtime preemption (implies `rt`).
+# If enabled, the MSRV follows `preempt`'s (currently Rust 1.100).
+preempt = ["rt", "dep:preempt", "dep:preempt-sched", "preempt-sched/runtime"]
+# Unstable feature. Requires `--cfg tokio_unstable` to enable.
+# OS asynchronous (hard) runtime preemption (implies `preempt`).
+# Requires the patched nightly `std` toolchain (`std::sync::preempt`).
+preempt-hard = ["preempt", "preempt-sched/hard"]
+# Unstable feature. Opt-in fair scheduling (`TaskGroup` WFQ + sticky MLFQ).
+preempt-fair = ["preempt", "preempt-sched/fair"]
 
 [dependencies]
 tokio-macros = { version = "~2.7.0", optional = true }
@@ -108,6 +118,13 @@ socket2 = { version = "0.6.3", optional = true, features = ["all"] }
 # Requires `--cfg tokio_unstable` to enable.
 [target.'cfg(tokio_unstable)'.dependencies]
 tracing = { version = "0.1.29", default-features = false, features = ["std"], optional = true } # Not in full
+
+# Currently unstable. The API exposed by these features may be broken at any time.
+# Requires `--cfg tokio_unstable` to enable.
+# If `preempt` is used, the MSRV follows `preempt`'s (currently Rust 1.100).
+[target.'cfg(all(tokio_unstable, not(loom)))'.dependencies]
+preempt = { path = "../../preempt/crates/preempt", default-features = false, optional = true } # Not in full
+preempt-sched = { path = "../../preempt/crates/preempt-sched", default-features = false, optional = true } # Not in full
 
 # Currently unstable. The API exposed by these features may be broken at any time.
 # Requires `--cfg tokio_unstable` to enable.
@@ -195,6 +212,9 @@ allowed_external_types = [
   "bytes::buf::buf_mut::BufMut",
   "tokio_macros::*",
   "libc::*::mode_t",
+  "preempt::*",
+  "preempt_core::*",
+  "preempt_sched::*",
 ]
 
 [package.metadata.cargo-semver-checks.lints]

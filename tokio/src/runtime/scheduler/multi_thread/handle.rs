@@ -122,6 +122,12 @@ impl task::Schedule for Arc<Handle> {
     fn yield_now(&self, task: Notified<Self>) {
         self.schedule_task(task, true);
     }
+
+    cfg_preempt_fair! {
+        fn fast_poll_threshold(&self) -> std::time::Duration {
+            self.shared.preempt.fast_poll_threshold()
+        }
+    }
 }
 
 impl Handle {

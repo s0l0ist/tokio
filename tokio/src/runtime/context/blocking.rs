@@ -1,5 +1,6 @@
 use super::{EnterRuntime, CONTEXT};
 
+use crate::loom::preempt::defer::{self, OptionalDeferGuard};
 use crate::loom::thread::AccessError;
 use crate::util::markers::NotSendOrSync;
 
@@ -12,7 +13,9 @@ pub(crate) struct BlockingRegionGuard {
     _p: PhantomData<NotSendOrSync>,
 }
 
-pub(crate) struct DisallowBlockInPlaceGuard(bool);
+/// Guard tracking that `block_in_place` is disallowed; the second field defers
+/// hard preemption until `Drop` restores `CONTEXT`.
+pub(crate) struct DisallowBlockInPlaceGuard(bool, #[allow(dead_code)] OptionalDeferGuard);
 
 pub(crate) fn try_enter_blocking_region() -> Option<BlockingRegionGuard> {
     CONTEXT
@@ -32,6 +35,7 @@ pub(crate) fn try_enter_blocking_region() -> Option<BlockingRegionGuard> {
 
 /// Disallows blocking in the current runtime context until the guard is dropped.
 pub(crate) fn disallow_block_in_place() -> DisallowBlockInPlaceGuard {
+    let defer = defer::guard();
     let reset = CONTEXT.try_with(|c| {
         if let EnterRuntime::Entered {
             allow_block_in_place: true,
@@ -46,7 +50,15 @@ pub(crate) fn disallow_block_in_place() -> DisallowBlockInPlaceGuard {
         }
     });
 
-    DisallowBlockInPlaceGuard(reset.unwrap_or(false))
+    let reset = reset.unwrap_or(false);
+    let defer = if reset {
+        OptionalDeferGuard::some(defer)
+    } else {
+        drop(defer);
+        OptionalDeferGuard::none()
+    };
+
+    DisallowBlockInPlaceGuard(reset, defer)
 }
 
 impl BlockingRegionGuard {

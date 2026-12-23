@@ -609,6 +609,16 @@ cfg_rt! {
         pub use dump::Dump;
     }
 
+    cfg_preempt! {
+        pub mod preempt;
+        pub use self::preempt::PreemptionConfig;
+    }
+
+    cfg_preempt_fair! {
+        mod task_group;
+        pub use self::task_group::{TaskGroup, TaskGroupConfig};
+    }
+
     mod task_hooks;
     pub(crate) use task_hooks::{TaskHooks, TaskCallback};
     cfg_unstable! {

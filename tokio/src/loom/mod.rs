@@ -3,6 +3,8 @@
 
 #![allow(unused)]
 
+pub(crate) mod preempt;
+
 #[cfg(not(all(test, loom)))]
 mod std;
 #[cfg(not(all(test, loom)))]

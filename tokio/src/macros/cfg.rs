@@ -779,3 +779,60 @@ macro_rules! cfg_not_schedule_latency {
         )*
     }
 }
+
+macro_rules! cfg_preempt {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            #[cfg_attr(docsrs, doc(cfg(all(tokio_unstable, feature = "preempt"))))]
+            $item
+        )*
+    };
+}
+
+macro_rules! cfg_not_preempt {
+    ($($item:item)*) => {
+        $(
+            #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
+            $item
+        )*
+    };
+}
+
+macro_rules! cfg_preempt_hard {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+            #[cfg_attr(docsrs, doc(cfg(all(tokio_unstable, feature = "preempt-hard"))))]
+            $item
+        )*
+    };
+}
+
+macro_rules! cfg_not_preempt_hard {
+    ($($item:item)*) => {
+        $(
+            #[cfg(not(all(tokio_unstable, feature = "preempt-hard", not(loom))))]
+            $item
+        )*
+    };
+}
+
+macro_rules! cfg_preempt_fair {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            #[cfg_attr(docsrs, doc(cfg(all(tokio_unstable, feature = "preempt-fair"))))]
+            $item
+        )*
+    };
+}
+
+macro_rules! cfg_not_preempt_fair {
+    ($($item:item)*) => {
+        $(
+            #[cfg(not(all(tokio_unstable, feature = "preempt-fair", not(loom))))]
+            $item
+        )*
+    };
+}

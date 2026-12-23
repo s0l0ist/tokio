@@ -159,6 +159,10 @@ pub struct Builder {
 
     /// When true, the blocking pool uses the sharded queue implementation.
     pub(super) sharded_blocking_queue: bool,
+
+    /// Runtime task preemption configuration.
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    pub(super) preemption: Option<crate::runtime::PreemptionConfig>,
 }
 
 cfg_unstable! {
@@ -373,6 +377,9 @@ impl Builder {
             enable_eager_driver_handoff: false,
 
             sharded_blocking_queue: sharded_blocking_queue_default(),
+
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            preemption: None,
         }
     }
 
@@ -1742,6 +1749,14 @@ impl Builder {
     fn build_current_thread_local_runtime(&mut self) -> io::Result<LocalRuntime> {
         use crate::runtime::local_runtime::LocalRuntimeScheduler;
 
+        #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+        if self.preemption.as_ref().is_some_and(|cfg| cfg.is_hard()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hard preemption is not supported on LocalRuntime because !Send tasks sharing Rc/Cell/RefCell are unsound under asynchronous preemption",
+            ));
+        }
+
         let tid = std::thread::current().id();
 
         let (scheduler, handle, blocking_pool) =
@@ -1805,10 +1820,12 @@ impl Builder {
                 track_task_schedule_latency: self.track_task_schedule_latency,
                 metrics_schedule_latency_histogram: self
                     .metrics_schedule_latency_histogram_builder(),
+                #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+                preemption: self.preemption.clone(),
             },
             local_tid,
             self.name.clone(),
-        );
+        )?;
 
         let handle = Handle {
             inner: scheduler::Handle::CurrentThread(handle),
@@ -2224,10 +2241,12 @@ cfg_rt_multi_thread! {
                     metrics_poll_count_histogram: self.metrics_poll_count_histogram_builder(),
                     track_task_schedule_latency: self.track_task_schedule_latency,
                     metrics_schedule_latency_histogram: self.metrics_schedule_latency_histogram_builder(),
+                    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+                    preemption: self.preemption.clone(),
                 },
                 self.timer_flavor,
                 self.name.clone(),
-            );
+            )?;
 
             let handle = Handle { inner: scheduler::Handle::MultiThread(handle) };
             let runtime =

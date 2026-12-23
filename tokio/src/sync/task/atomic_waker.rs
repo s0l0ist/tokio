@@ -311,6 +311,10 @@ impl AtomicWaker {
     /// Attempts to take the `Waker` value out of the `AtomicWaker` with the
     /// intention that the caller will wake the task later.
     pub(crate) fn take_waker(&self) -> Option<Waker> {
+        // Keep `WAKING` brief so `register_by_ref` on the same worker cannot
+        // spin waiting on a suspended holder.
+        let _defer = crate::loom::preempt::defer::guard();
+
         // AcqRel ordering is used in order to acquire the value of the `waker`
         // cell as well as to establish a `release` ordering with whatever
         // memory the `AtomicWaker` is associated with.

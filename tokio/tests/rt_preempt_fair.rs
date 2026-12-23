@@ -1,0 +1,1014 @@
+#![warn(rust_2018_idioms)]
+#![cfg(all(
+    tokio_unstable,
+    feature = "full",
+    feature = "preempt-fair",
+    not(loom),
+    not(miri),
+    not(target_os = "wasi")
+))]
+
+#[cfg(panic = "unwind")]
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::runtime::preempt::AccountingClock;
+#[cfg(feature = "preempt-hard")]
+use tokio::runtime::TaskGroup;
+use tokio::runtime::{Builder, PreemptionConfig, TaskGroupConfig};
+use tokio::sync::mpsc;
+use tokio::task::coop;
+#[cfg(feature = "preempt-hard")]
+use tokio::task::JoinSet;
+
+fn spin_for(dur: Duration) {
+    let start = Instant::now();
+    let mut acc = 0u64;
+    while start.elapsed() < dur {
+        for i in 0..256u64 {
+            acc = acc.wrapping_add(std::hint::black_box(i));
+        }
+    }
+    std::hint::black_box(acc);
+}
+
+fn soft_cfg(soft_ms: u64) -> PreemptionConfig {
+    PreemptionConfig::soft(Duration::from_millis(soft_ms)).tick_interval(Duration::from_millis(1))
+}
+
+#[cfg(feature = "preempt-hard")]
+fn hard_only_cfg(hard_ms: u64) -> PreemptionConfig {
+    PreemptionConfig::hard(Duration::from_millis(hard_ms)).tick_interval(Duration::from_millis(1))
+}
+
+#[cfg(feature = "preempt-hard")]
+fn staged_cfg(soft_ms: u64, hard_ms: u64) -> PreemptionConfig {
+    PreemptionConfig::staged(
+        Duration::from_millis(soft_ms),
+        Duration::from_millis(hard_ms),
+    )
+    .tick_interval(Duration::from_millis(1))
+}
+
+fn build_rt(is_mt: bool, workers: usize, cfg: PreemptionConfig) -> tokio::runtime::Runtime {
+    if is_mt {
+        Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .preemption(cfg)
+            .build()
+            .unwrap()
+    } else {
+        Builder::new_current_thread()
+            .enable_all()
+            .preemption(cfg)
+            .build()
+            .unwrap()
+    }
+}
+
+#[cfg(feature = "preempt-hard")]
+#[test]
+fn task_group_try_current_tls_and_explicit_spawn_boundary() {
+    for is_mt in [false, true] {
+        let rt = build_rt(is_mt, 2, hard_only_cfg(3));
+        rt.block_on(async {
+            assert!(TaskGroup::try_current().is_none());
+
+            let handle = tokio::runtime::Handle::current();
+            let group = handle.create_task_group(TaskGroupConfig::new().weight(250));
+            assert_eq!(group.weight(), 250);
+            assert_eq!(group.active_tasks(), 0);
+
+            // Plain `group.spawn` sets `TaskGroup::try_current()`, survives hard
+            // suspension, and does NOT implicitly inherit onto plain `tokio::spawn`.
+            let sibling_ran = Arc::new(AtomicBool::new(false));
+            let sibling_flag = Arc::clone(&sibling_ran);
+            let group_ref = group.clone();
+
+            let grouped = group.spawn(async move {
+                let before = TaskGroup::try_current().expect("expected current group before spin");
+                assert!(before.ptr_eq(&group_ref));
+
+                // Spin until hard preemption lets the companion run.
+                let start = Instant::now();
+                while !sibling_flag.load(Ordering::SeqCst)
+                    && start.elapsed() < Duration::from_millis(500)
+                {
+                    spin_for(Duration::from_millis(1));
+                }
+
+                let after = TaskGroup::try_current()
+                    .expect("expected current group preserved across hard suspension");
+                assert!(after.ptr_eq(&group_ref));
+
+                // Explicit boundary: plain `tokio::spawn` inside a grouped task
+                // must NOT implicitly inherit the caller's group.
+                let ungrouped_child = tokio::spawn(async { TaskGroup::try_current().is_none() })
+                    .await
+                    .unwrap();
+                assert!(ungrouped_child);
+
+                // Nested ungrouped LocalSet task polled inside `block_in_place`
+                // on the same runtime must not leak the outer task's group
+                // through TLS, and the outer task's group must remain intact
+                // afterward.
+                if is_mt {
+                    let h = tokio::runtime::Handle::current();
+                    let local_ungrouped = tokio::task::block_in_place(|| {
+                        let local = tokio::task::LocalSet::new();
+                        h.block_on(local.run_until(async {
+                            tokio::task::spawn_local(async { TaskGroup::try_current().is_none() })
+                                .await
+                                .unwrap()
+                        }))
+                    });
+                    assert!(local_ungrouped);
+                    assert!(TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&group_ref)));
+                }
+
+                // Explicit opt-in via `TaskGroup::try_current()` works cleanly.
+                let current = TaskGroup::try_current().unwrap();
+                let explicit_child =
+                    current
+                        .spawn(async move {
+                            TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&group_ref))
+                        })
+                        .await
+                        .unwrap();
+                assert!(explicit_child);
+            });
+
+            let companion = tokio::spawn(async move {
+                assert!(TaskGroup::try_current().is_none());
+                sibling_ran.store(true, Ordering::SeqCst);
+            });
+
+            companion.await.unwrap();
+            grouped.await.unwrap();
+
+            // Verify `JoinSet::spawn_in_group` and `Handle::spawn_in_group`.
+            let mut set = JoinSet::new();
+            let g1 = group.clone();
+            set.spawn_in_group(&group, async move {
+                TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g1))
+            });
+            assert!(set.join_next().await.unwrap().unwrap());
+
+            let g2 = group.clone();
+            let via_handle = handle
+                .spawn_in_group(&group, async move {
+                    TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g2))
+                })
+                .await
+                .unwrap();
+            assert!(via_handle);
+
+            // Verify `active_tasks()` drops back to 0 on normal completion, abort, and panic.
+            let aborted = group.spawn(std::future::pending::<()>());
+            assert!(group.active_tasks() >= 1);
+            aborted.abort();
+            let _ = aborted.await;
+
+            #[cfg(panic = "unwind")]
+            {
+                let panicked = group.spawn(async { panic!("intentional panic") });
+                let _ = panicked.await;
+            }
+
+            // Wait briefly for task headers to finish deallocating on multi-thread.
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while group.active_tasks() != 0 && Instant::now() < deadline {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(group.active_tasks(), 0, "is_mt={is_mt}");
+            assert!(group.cpu_time() > Duration::ZERO, "is_mt={is_mt}");
+            assert!(group.vruntime() > Duration::ZERO, "is_mt={is_mt}");
+        });
+    }
+}
+
+#[test]
+fn task_group_soft_weighted_fairness_asymmetric_fanout() {
+    // 16 tasks in Group A (weight 100) vs 2 tasks in Group B (weight 100):
+    // Under flat FIFO, Group B would get 2/18 = 11% of CPU.
+    // Under TaskGroup CFS WFQ (including the 4-worker low-fanout case where
+    // Group B's queue empties whenever both of its tasks execute concurrently),
+    // Group B should get ~50% (assert >= 30%).
+    for (is_mt, workers) in [(false, 1), (true, 2), (true, 4)] {
+        let rt = build_rt(is_mt, workers, soft_cfg(2));
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let group_a = handle.create_task_group(TaskGroupConfig::new().weight(100));
+            let group_b = handle.create_task_group(TaskGroupConfig::new().weight(100));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let work_a = Arc::new(AtomicU64::new(0));
+            let work_b = Arc::new(AtomicU64::new(0));
+            let mut tasks = Vec::new();
+
+            for _ in 0..16 {
+                let stop = Arc::clone(&stop);
+                let work = Arc::clone(&work_a);
+                tasks.push(group_a.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(250));
+                        work.fetch_add(1, Ordering::Relaxed);
+                        coop::consume_budget().await;
+                    }
+                }));
+            }
+            for _ in 0..2 {
+                let stop = Arc::clone(&stop);
+                let work = Arc::clone(&work_b);
+                tasks.push(group_b.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(250));
+                        work.fetch_add(1, Ordering::Relaxed);
+                        coop::consume_budget().await;
+                    }
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            stop.store(true, Ordering::Relaxed);
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            let a = work_a.load(Ordering::Relaxed) as f64;
+            let b = work_b.load(Ordering::Relaxed) as f64;
+            let share_b = b / (a + b);
+            assert!(
+                (0.30..=0.70).contains(&share_b),
+                "expected ~50% share for 2-task Group B vs 16-task Group A, got {:.1}% (a={a}, b={b}, cpu_a={:?}, cpu_b={:?}, is_mt={is_mt}, workers={workers})",
+                share_b * 100.0,
+                group_a.cpu_time(),
+                group_b.cpu_time(),
+            );
+        });
+    }
+
+    // Weighted 3:1 ratio: Group A (weight 100, 8 tasks) vs Group B (weight 300, 4 tasks).
+    for is_mt in [false, true] {
+        let workers = if is_mt { 2 } else { 1 };
+        let rt = build_rt(is_mt, workers, soft_cfg(2));
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let group_a = handle.create_task_group(TaskGroupConfig::new().weight(100));
+            let group_b = handle.create_task_group(TaskGroupConfig::new().weight(300));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut tasks = Vec::new();
+
+            for _ in 0..8 {
+                let stop = Arc::clone(&stop);
+                tasks.push(group_a.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(250));
+                        coop::consume_budget().await;
+                    }
+                }));
+            }
+            for _ in 0..4 {
+                let stop = Arc::clone(&stop);
+                tasks.push(group_b.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(250));
+                        coop::consume_budget().await;
+                    }
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            stop.store(true, Ordering::Relaxed);
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            let cpu_a = group_a.cpu_time().as_secs_f64();
+            let cpu_b = group_b.cpu_time().as_secs_f64();
+            let ratio = cpu_b / cpu_a.max(1e-9);
+            assert!(
+                (1.8..=4.8).contains(&ratio),
+                "expected ~3:1 CPU ratio for weight 300 vs 100, got {:.2}x (cpu_a={:?}, cpu_b={:?}, is_mt={is_mt})",
+                ratio,
+                group_a.cpu_time(),
+                group_b.cpu_time(),
+            );
+        });
+    }
+}
+
+#[cfg(feature = "preempt-hard")]
+#[test]
+fn task_group_hard_weighted_fairness_in_suspended_queue() {
+    // Non-yielding CPU loops trapped in SuspendedQueue under Hard preemption.
+    // Single worker ensures all suspended entries live in one SuspendedQueue
+    // and directly exercises `SuspendedQueue::pop_for_resume_by`.
+    for is_mt in [false, true] {
+        let rt = build_rt(is_mt, 1, hard_only_cfg(3));
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let group_a = handle.create_task_group(TaskGroupConfig::new().weight(100));
+            let group_b = handle.create_task_group(TaskGroupConfig::new().weight(300));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut tasks = Vec::new();
+
+            // 5 non-yielding tasks in Group A vs 1 non-yielding task in Group B.
+            // Under FIFO SuspendedQueue, Group B would get 1/6 = 16.7% CPU.
+            // Under weighted CFS SuspendedQueue (300 vs 100), Group B should get ~75%.
+            for _ in 0..5 {
+                let stop = Arc::clone(&stop);
+                tasks.push(group_a.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(200));
+                    }
+                }));
+            }
+            {
+                let stop = Arc::clone(&stop);
+                tasks.push(group_b.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(200));
+                    }
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            stop.store(true, Ordering::Relaxed);
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            let cpu_a = group_a.cpu_time().as_secs_f64();
+            let cpu_b = group_b.cpu_time().as_secs_f64();
+            let ratio = cpu_b / cpu_a.max(1e-9);
+            assert!(
+                ratio >= 1.6,
+                "expected weighted Group B (300, 1 task) to significantly outrun Group A (100, 5 tasks) in Hard SuspendedQueue, got {:.2}x (cpu_a={:?}, cpu_b={:?}, is_mt={is_mt})",
+                ratio,
+                group_a.cpu_time(),
+                group_b.cpu_time(),
+            );
+        });
+    }
+}
+
+#[test]
+fn task_group_wake_time_demoted_routing_when_over_vruntime() {
+    for is_mt in [false, true] {
+        let rt = build_rt(is_mt, 1, soft_cfg(2));
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let metrics = handle.metrics();
+            let heavy = handle.create_task_group(TaskGroupConfig::new().weight(100));
+            let light = handle.create_task_group(TaskGroupConfig::new().weight(100));
+
+            // Burn CPU in `heavy` without hitting a cooperative yield point
+            // (`try_send` is synchronous), so `heavy.vruntime()` runs well
+            // ahead of `min_vruntime + slack` while `light` stays at 0.
+            let (tx, mut rx) = mpsc::channel::<()>(4);
+            let (ack_tx, mut ack_rx) = mpsc::channel::<()>(4);
+
+            let worker = heavy.spawn(async move {
+                spin_for(Duration::from_millis(15));
+                ack_tx.try_send(()).unwrap();
+                rx.recv().await.unwrap();
+                ack_tx.try_send(()).unwrap();
+            });
+
+            ack_rx.recv().await.unwrap();
+
+            // Run the spawn + queue-depth assertions on the single worker so a
+            // background worker thread cannot pop `sibling` before we observe
+            // `demoted_queue_depth()` under `multi_thread`.
+            let (light_task, sibling, sibling_done) = tokio::spawn(async move {
+                // Fresh task in `light` (vruntime == 0) must stay in the ready queue.
+                let depth_before = metrics.demoted_queue_depth();
+                let light_task = light.spawn(async {});
+                assert_eq!(
+                    metrics.demoted_queue_depth(),
+                    depth_before,
+                    "expected fresh under-budget group to stay in the ready queue (is_mt={is_mt})"
+                );
+
+                // Fresh sibling in over-vruntime `heavy` must route straight into
+                // the demoted queue even though this new task has `preempt_cpu_score == 0`.
+                let sibling_done = Arc::new(AtomicBool::new(false));
+                let sf = Arc::clone(&sibling_done);
+                let sibling = heavy.spawn(async move {
+                    sf.store(true, Ordering::SeqCst);
+                });
+                assert!(
+                    metrics.demoted_queue_depth() > depth_before,
+                    "expected over-vruntime group spawn to route directly to the demoted queue (is_mt={is_mt}, vr={:?})",
+                    heavy.vruntime(),
+                );
+                (light_task, sibling, sibling_done)
+            })
+            .await
+            .unwrap();
+
+            tx.send(()).await.unwrap();
+            ack_rx.recv().await.unwrap();
+            worker.await.unwrap();
+            light_task.await.unwrap();
+            sibling.await.unwrap();
+            assert!(sibling_done.load(Ordering::SeqCst));
+        });
+    }
+}
+
+#[test]
+fn task_group_cfs_sleeper_clamping_prevents_credit_hoarding() {
+    #[cfg(feature = "preempt-hard")]
+    let modes: &[bool] = &[false, true];
+    #[cfg(not(feature = "preempt-hard"))]
+    let modes: &[bool] = &[false];
+
+    for &is_hard in modes {
+        #[cfg(feature = "preempt-hard")]
+        let cfg = if is_hard {
+            hard_only_cfg(3)
+        } else {
+            soft_cfg(2)
+        };
+        #[cfg(not(feature = "preempt-hard"))]
+        let cfg = soft_cfg(2);
+        let rt = build_rt(true, 1, cfg);
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let group_a = handle.create_task_group(TaskGroupConfig::new().weight(100));
+            let group_b = handle.create_task_group(TaskGroupConfig::new().weight(100));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ticks_a = Arc::new(AtomicU64::new(0));
+            let ticks_b = Arc::new(AtomicU64::new(0));
+
+            // Phase 1: Group A runs heavily for 80ms while Group B is idle.
+            let mut tasks = Vec::new();
+            for _ in 0..3 {
+                let stop = Arc::clone(&stop);
+                let ticks = Arc::clone(&ticks_a);
+                tasks.push(group_a.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(200));
+                        ticks.fetch_add(1, Ordering::Relaxed);
+                        if !is_hard {
+                            coop::consume_budget().await;
+                        }
+                    }
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let a_before_b = ticks_a.load(Ordering::Relaxed);
+
+            // Phase 2: Group B wakes up after being idle for 80ms.
+            // Without CFS sleeper clamping, Group B (vruntime=0 vs A's 80ms)
+            // would starve Group A for the entire next 80ms!
+            // With sleeper clamping, both A and B share CPU fairly (~50/50).
+            for _ in 0..2 {
+                let stop = Arc::clone(&stop);
+                let ticks = Arc::clone(&ticks_b);
+                tasks.push(group_b.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(200));
+                        ticks.fetch_add(1, Ordering::Relaxed);
+                        if !is_hard {
+                            coop::consume_budget().await;
+                        }
+                    }
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            stop.store(true, Ordering::Relaxed);
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            let a_during_contention = ticks_a.load(Ordering::Relaxed).saturating_sub(a_before_b);
+            let b_during_contention = ticks_b.load(Ordering::Relaxed);
+            let total = (a_during_contention + b_during_contention).max(1) as f64;
+            let share_a = a_during_contention as f64 / total;
+            let share_b = b_during_contention as f64 / total;
+
+            assert!(
+                share_a >= 0.20 && share_b >= 0.20,
+                "expected CFS sleeper clamping to prevent Group B from starving Group A (is_hard={is_hard}, share_a={:.1}%, share_b={:.1}%, a={a_during_contention}, b={b_during_contention})",
+                share_a * 100.0,
+                share_b * 100.0,
+            );
+        });
+    }
+}
+
+#[test]
+fn task_group_thread_cpu_accounting_clock() {
+    for is_mt in [false, true] {
+        #[cfg(feature = "preempt-hard")]
+        let cfg = staged_cfg(2, 5).with_accounting_clock(AccountingClock::ThreadCpu);
+        #[cfg(not(feature = "preempt-hard"))]
+        let cfg = soft_cfg(2).with_accounting_clock(AccountingClock::ThreadCpu);
+        let rt = build_rt(is_mt, 2, cfg);
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let g_low = handle.create_task_group(TaskGroupConfig::new().weight(100));
+            let g_high = handle.create_task_group(TaskGroupConfig::new().weight(200));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut tasks = Vec::new();
+            for _ in 0..4 {
+                let stop = Arc::clone(&stop);
+                tasks.push(g_low.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(250));
+                        coop::consume_budget().await;
+                    }
+                }));
+            }
+            for _ in 0..4 {
+                let stop = Arc::clone(&stop);
+                tasks.push(g_high.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(250));
+                        coop::consume_budget().await;
+                    }
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            stop.store(true, Ordering::Relaxed);
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            assert!(g_low.cpu_time() > Duration::ZERO, "is_mt={is_mt}");
+            assert!(g_high.cpu_time() > Duration::ZERO, "is_mt={is_mt}");
+            assert!(g_low.vruntime() > Duration::ZERO, "is_mt={is_mt}");
+            assert!(g_high.vruntime() > Duration::ZERO, "is_mt={is_mt}");
+
+            // Dynamically change weight and verify getter reflects it.
+            g_low.set_weight(400);
+            assert_eq!(g_low.weight(), 400);
+        });
+    }
+}
+
+#[test]
+fn task_group_high_cardinality_lifecycle_and_shutdown_drain() {
+    for is_mt in [false, true] {
+        // 1. High-cardinality short-lived groups: create 400 groups, run work,
+        //    drop handles, and verify clean completion.
+        let rt = build_rt(is_mt, 2, soft_cfg(2));
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let completed = Arc::new(AtomicUsize::new(0));
+            let mut joins = Vec::with_capacity(400);
+            for i in 0..400u32 {
+                let g = handle.create_task_group(TaskGroupConfig::new().weight(50 + (i % 200)));
+                let done = Arc::clone(&completed);
+                joins.push(g.spawn(async move {
+                    if i % 10 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                }));
+            }
+            for j in joins {
+                j.await.unwrap();
+            }
+            assert_eq!(completed.load(Ordering::Relaxed), 400);
+        });
+        drop(rt);
+
+        // 2. Shutdown drain with queued grouped demoted tasks across 50 groups.
+        #[cfg(feature = "preempt-hard")]
+        let drain_cfg = staged_cfg(1, 3);
+        #[cfg(not(feature = "preempt-hard"))]
+        let drain_cfg = soft_cfg(1);
+        let rt = build_rt(is_mt, 2, drain_cfg);
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            for _ in 0..50 {
+                let g = handle.create_task_group(TaskGroupConfig::new());
+                g.spawn(async {
+                    loop {
+                        spin_for(Duration::from_millis(2));
+                        coop::consume_budget().await;
+                    }
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        });
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn task_group_cross_runtime_spawn_panics() {
+    let rt_a = build_rt(true, 1, soft_cfg(2));
+    let rt_b = build_rt(true, 1, soft_cfg(2));
+    let group_a = rt_a.handle().create_task_group(TaskGroupConfig::new());
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        drop(rt_b.handle().spawn_in_group(&group_a, async {}));
+    }));
+    assert!(
+        res.is_err(),
+        "expected spawning into a TaskGroup from another runtime to panic"
+    );
+}
+
+#[cfg(feature = "preempt-hard")]
+#[test]
+fn hard_mlfq_sticky_demotion_routes_rewoken_hog_to_demoted_and_promotes_after_fast_polls() {
+    for is_mt in [false, true] {
+        let rt = if is_mt {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .preemption(staged_cfg(1, 3))
+                .build()
+                .unwrap()
+        } else {
+            Builder::new_current_thread()
+                .preemption(staged_cfg(1, 3))
+                .build()
+                .unwrap()
+        };
+
+        let metrics = rt.metrics();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(8);
+            let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<usize>(8);
+            let phase1_done = Arc::new(AtomicBool::new(false));
+            let sibling_preempted_hog = Arc::new(AtomicBool::new(false));
+
+            // Spawn a task that starts as a CPU hog (gets hard-preempted while
+            // a companion task is pending), then awaits channel messages with
+            // fast polls so we can observe:
+            // 1. Immediately after preemption, waking it via `mpsc` routes it
+            //    straight into the demoted queue (`demoted_queue_depth() > 0`) rather than
+            //    re-polluting ready queues.
+            // 2. After 4 fast polls (< slice / 4), its sticky MLFQ score decays
+            //    back to 0 and subsequent wakes route back to the ready queue.
+            let p1 = Arc::clone(&phase1_done);
+            let companion_ran = Arc::clone(&sibling_preempted_hog);
+            let hog = tokio::spawn(async move {
+                // Phase 1: spin until hard preemption lets `companion` run
+                // (bounded so a failure surfaces cleanly instead of hanging).
+                let start = Instant::now();
+                while !companion_ran.load(Ordering::SeqCst)
+                    && start.elapsed() < Duration::from_millis(500)
+                {
+                    spin_for(Duration::from_millis(1));
+                }
+                p1.store(true, Ordering::SeqCst);
+                done_tx.send(0).await.unwrap();
+
+                // Phase 2: receive 6 fast wakeups.
+                for i in 1..=6 {
+                    rx.recv().await.unwrap();
+                    done_tx.send(i).await.unwrap();
+                }
+            });
+
+            // Companion task so work-aware `hard_cfg` sees pending work and
+            // preempts `hog` during Phase 1.
+            let p1_check = Arc::clone(&phase1_done);
+            let preempted_flag = Arc::clone(&sibling_preempted_hog);
+            let companion = tokio::spawn(async move {
+                if !p1_check.load(Ordering::SeqCst) {
+                    preempted_flag.store(true, Ordering::SeqCst);
+                }
+            });
+
+            companion.await.unwrap();
+            assert_eq!(done_rx.recv().await, Some(0));
+            assert!(
+                sibling_preempted_hog.load(Ordering::SeqCst),
+                "expected initial spin to hard-preempt while companion was pending (is_mt={is_mt})"
+            );
+
+            // First channel wake after hard preemption must route to the demoted queue.
+            tx.send(()).await.unwrap();
+            assert!(
+                metrics.demoted_queue_depth() >= 1,
+                "expected sticky CPU-bound task to route straight to the demoted queue on channel wake (is_mt={is_mt})"
+            );
+            assert_eq!(done_rx.recv().await, Some(1));
+
+            // Drain enough fast polls (4 decays total: 4 -> 3 -> 2 -> 1 -> 0)
+            // for the task to promote back to the ready queue.
+            for i in 2..=5 {
+                tx.send(()).await.unwrap();
+                assert_eq!(done_rx.recv().await, Some(i));
+            }
+
+            // Now score == 0: waking it must route to the ready queue (not `demoted`).
+            tx.send(()).await.unwrap();
+            assert_eq!(
+                metrics.demoted_queue_depth(),
+                0,
+                "expected promoted task to wake into the ready queue after fast polls (is_mt={is_mt})"
+            );
+            assert_eq!(done_rx.recv().await, Some(6));
+
+            hog.await.unwrap();
+        });
+    }
+}
+
+#[cfg(feature = "preempt-hard")]
+#[test]
+fn hard_mlfq_rewoken_hogs_do_not_starve_freshly_woken_tcp_rpcs() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let rt = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .preemption(staged_cfg(1, 3))
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            while sock.read_exact(&mut buf).await.is_ok() {
+                sock.write_all(&buf).await.unwrap();
+            }
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.set_nodelay(true).unwrap();
+
+        // Spawn 16 CPU hogs that repeatedly spin and yield across an internal
+        // channel (mimicking pipelined compute partitions). Sticky MLFQ keeps
+        // them in the stealable demoted queue across wakes so ready queues stay clean for RPCs.
+        let hogs_done = Arc::new(AtomicUsize::new(0));
+        let mut hogs = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let done = Arc::clone(&hogs_done);
+            hogs.push(tokio::spawn(async move {
+                for _ in 0..3 {
+                    spin_for(Duration::from_millis(10));
+                    tokio::task::yield_now().await;
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        let mut buf = [0u8; 4];
+        for i in 0u32..8 {
+            let payload = i.to_le_bytes();
+            client.write_all(&payload).await.unwrap();
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, payload);
+        }
+
+        let completed_before_rpcs = hogs_done.load(Ordering::SeqCst);
+        assert!(
+            completed_before_rpcs < 16,
+            "expected TCP RPCs to complete well before all 16 CPU hogs finished (hogs_done={completed_before_rpcs})"
+        );
+
+        drop(client);
+        let _ = server.await;
+        for h in hogs {
+            h.await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn task_group_block_in_place_handoff_does_not_pin_min_vruntime() {
+    #[cfg(feature = "preempt-hard")]
+    let modes: &[bool] = &[false, true];
+    #[cfg(not(feature = "preempt-hard"))]
+    let modes: &[bool] = &[false];
+
+    for &is_hard in modes {
+        #[cfg(feature = "preempt-hard")]
+        let cfg = if is_hard {
+            hard_only_cfg(3)
+        } else {
+            soft_cfg(2)
+        };
+        #[cfg(not(feature = "preempt-hard"))]
+        let cfg = soft_cfg(2);
+
+        // 1 worker guarantees the `block_in_place` replacement thread reuses
+        // `worker_index == 0` while Thread 1's `FairRunGuard` is still live.
+        let rt = build_rt(true, 1, cfg);
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let group_a = handle.create_task_group(TaskGroupConfig::new().weight(100));
+            let group_b = handle.create_task_group(TaskGroupConfig::new().weight(100));
+            let group_c = handle.create_task_group(TaskGroupConfig::new().weight(100));
+
+            let a_in_blocking = Arc::new(AtomicBool::new(false));
+            let b_running = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let ticks_b = Arc::new(AtomicU64::new(0));
+            let ticks_c = Arc::new(AtomicU64::new(0));
+
+            // Phase 1: Group A burns ~1ms then calls `block_in_place`, handing
+            // worker 0 off to a replacement thread and exiting *while* Group B
+            // is actively running on worker 0 (non-LIFO guard drop order).
+            let a_flag = Arc::clone(&a_in_blocking);
+            let b_flag = Arc::clone(&b_running);
+            let task_a = group_a.spawn(async move {
+                spin_for(Duration::from_millis(1));
+                tokio::task::block_in_place(move || {
+                    a_flag.store(true, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !b_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // Exit `block_in_place` while Group B is executing on worker 0.
+                    std::thread::sleep(Duration::from_millis(5));
+                });
+            });
+
+            while !a_in_blocking.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+
+            // Phase 2: Group B runs on the replacement worker 0 for ~80ms.
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                let stop = Arc::clone(&stop);
+                let ticks = Arc::clone(&ticks_b);
+                let b_flag = Arc::clone(&b_running);
+                tasks.push(group_b.spawn(async move {
+                    b_flag.store(true, Ordering::Release);
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(200));
+                        ticks.fetch_add(1, Ordering::Relaxed);
+                        if !is_hard {
+                            coop::consume_budget().await;
+                        }
+                    }
+                }));
+            }
+
+            task_a.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let b_before_c = ticks_b.load(Ordering::Relaxed);
+
+            // Phase 3: Group C wakes up after being idle since t=0.
+            // If `block_in_place` had corrupted `worker_running[0]` with Group A's
+            // stale 1ms floor, `min_vruntime` would remain pinned near 1ms and
+            // Group C would hoard ~80ms of credit, starving Group B.
+            for _ in 0..2 {
+                let stop = Arc::clone(&stop);
+                let ticks = Arc::clone(&ticks_c);
+                tasks.push(group_c.spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(200));
+                        ticks.fetch_add(1, Ordering::Relaxed);
+                        if !is_hard {
+                            coop::consume_budget().await;
+                        }
+                    }
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            stop.store(true, Ordering::Relaxed);
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            let b_during = ticks_b.load(Ordering::Relaxed).saturating_sub(b_before_c);
+            let c_during = ticks_c.load(Ordering::Relaxed);
+            let total = (b_during + c_during).max(1) as f64;
+            let share_b = b_during as f64 / total;
+            let share_c = c_during as f64 / total;
+
+            assert!(
+                share_b >= 0.20 && share_c >= 0.20,
+                "expected `block_in_place` handoff not to pin `min_vruntime` and starve Group B (is_hard={is_hard}, share_b={:.1}%, share_c={:.1}%, b={b_during}, c={c_during})",
+                share_b * 100.0,
+                share_c * 100.0,
+            );
+        });
+    }
+}
+
+#[cfg(feature = "preempt-hard")]
+#[test]
+fn task_group_hard_weighted_fairness_against_ungrouped() {
+    // Verify hard-suspended ungrouped tasks respect `default_vruntime` against
+    // both higher-weight (1000) and lower-weight (10) `TaskGroup`s rather than
+    // collapsing to a 50/50 split.
+    for is_mt in [false, true] {
+        for (weight, expect_group_dominant) in [(1_000_u32, true), (10_u32, false)] {
+            let rt = build_rt(is_mt, 1, hard_only_cfg(3));
+            rt.block_on(async {
+                let handle = tokio::runtime::Handle::current();
+                let group = handle.create_task_group(TaskGroupConfig::new().weight(weight));
+                let stop = Arc::new(AtomicBool::new(false));
+                let group_ticks = Arc::new(AtomicU64::new(0));
+                let ungrouped_ticks = Arc::new(AtomicU64::new(0));
+
+                let stop_g = Arc::clone(&stop);
+                let ticks_g = Arc::clone(&group_ticks);
+                let grouped_task = group.spawn(async move {
+                    while !stop_g.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(200));
+                        ticks_g.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+
+                let stop_u = Arc::clone(&stop);
+                let ticks_u = Arc::clone(&ungrouped_ticks);
+                let ungrouped_task = tokio::spawn(async move {
+                    while !stop_u.load(Ordering::Relaxed) {
+                        spin_for(Duration::from_micros(200));
+                        ticks_u.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                stop.store(true, Ordering::Relaxed);
+
+                grouped_task.await.unwrap();
+                ungrouped_task.await.unwrap();
+
+                let g = group_ticks.load(Ordering::Relaxed);
+                let u = ungrouped_ticks.load(Ordering::Relaxed);
+                let total = (g + u).max(1) as f64;
+                let g_share = g as f64 / total;
+                let u_share = u as f64 / total;
+
+                if expect_group_dominant {
+                    assert!(
+                        g_share >= 0.65 && u > 0,
+                        "expected weight({weight}) group to dominate hard-suspended ungrouped task (is_mt={is_mt}, g_share={:.1}%, g={g}, u={u})",
+                        g_share * 100.0
+                    );
+                } else {
+                    assert!(
+                        u_share >= 0.65 && g > 0,
+                        "expected ungrouped task to dominate hard-suspended weight({weight}) group (is_mt={is_mt}, u_share={:.1}%, g={g}, u={u})",
+                        u_share * 100.0
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn task_group_thread_cpu_accounting_bills_demoted_ungrouped_cpu_not_wall() {
+    // Under `AccountingClock::ThreadCpu`, demoted ungrouped polls must bill
+    // thread CPU time (not wall time) into `default_vruntime` / `min_vruntime`.
+    for is_mt in [false, true] {
+        let cfg = soft_cfg(2).with_accounting_clock(AccountingClock::ThreadCpu);
+        let rt = build_rt(is_mt, 1, cfg);
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let h = handle.clone();
+            let v_before = tokio::spawn(async move {
+                // Spin until soft preemption fires so `consume_budget().await`
+                // demotes this ungrouped task into the default WFQ queue.
+                let start = Instant::now();
+                while coop::has_budget_remaining() && start.elapsed() < Duration::from_millis(200) {
+                    spin_for(Duration::from_millis(1));
+                }
+                coop::consume_budget().await;
+
+                // Now running as a demoted ungrouped poll (`is_demoted == true`).
+                // Record `min_vruntime` before sleeping off-CPU for 50 ms.
+                let probe = h.create_task_group(TaskGroupConfig::new()).vruntime();
+                std::thread::sleep(Duration::from_millis(50));
+                probe
+            })
+            .await
+            .unwrap();
+
+            let v_after = handle.create_task_group(TaskGroupConfig::new()).vruntime();
+            let delta = v_after.saturating_sub(v_before);
+            assert!(
+                v_before > Duration::ZERO,
+                "expected initial demoted ungrouped slice to advance min_vruntime (is_mt={is_mt}, v_before={v_before:?})"
+            );
+            assert!(
+                delta < Duration::from_millis(25),
+                "expected 50ms off-CPU sleep in demoted ungrouped poll to bill ThreadCpu (<< 25ms) rather than wall time (is_mt={is_mt}, v_before={v_before:?}, v_after={v_after:?}, delta={delta:?})"
+            );
+        });
+    }
+}

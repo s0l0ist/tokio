@@ -21,6 +21,10 @@ pub struct RuntimeMetrics {
     handle: Handle,
 }
 
+cfg_preempt! {
+    mod preempt;
+}
+
 impl RuntimeMetrics {
     pub(crate) fn new(handle: Handle) -> RuntimeMetrics {
         RuntimeMetrics { handle }
