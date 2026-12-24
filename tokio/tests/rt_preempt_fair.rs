@@ -373,20 +373,17 @@ fn task_group_wake_time_demoted_routing_when_over_vruntime() {
             // ahead of `min_vruntime + slack` while `light` stays at 0.
             let (tx, mut rx) = mpsc::channel::<()>(4);
             let (ack_tx, mut ack_rx) = mpsc::channel::<()>(4);
+            let (done_tx, mut done_rx) = mpsc::channel::<()>(4);
 
-            let worker = heavy.spawn(async move {
-                spin_for(Duration::from_millis(15));
-                ack_tx.try_send(()).unwrap();
-                rx.recv().await.unwrap();
-                ack_tx.try_send(()).unwrap();
-            });
+            // Spawn the checker on the single worker BEFORE `worker` starts so
+            // `ack_tx.try_send(())` wakes it onto the worker's ready queue
+            // before `worker` finishes polling (avoiding a cross-thread race
+            // where the worker pops `worker` back out of `DemotedQueue` and
+            // advances `min_vruntime` before `block_on` spawns the checker).
+            let checker_heavy = heavy.clone();
+            let checker = tokio::spawn(async move {
+                ack_rx.recv().await.unwrap();
 
-            ack_rx.recv().await.unwrap();
-
-            // Run the spawn + queue-depth assertions on the single worker so a
-            // background worker thread cannot pop `sibling` before we observe
-            // `demoted_queue_depth()` under `multi_thread`.
-            let (light_task, sibling, sibling_done) = tokio::spawn(async move {
                 // Fresh task in `light` (vruntime == 0) must stay in the ready queue.
                 let depth_before = metrics.demoted_queue_depth();
                 let light_task = light.spawn(async {});
@@ -400,21 +397,33 @@ fn task_group_wake_time_demoted_routing_when_over_vruntime() {
                 // the demoted queue even though this new task has `preempt_cpu_score == 0`.
                 let sibling_done = Arc::new(AtomicBool::new(false));
                 let sf = Arc::clone(&sibling_done);
-                let sibling = heavy.spawn(async move {
+                let sibling = checker_heavy.spawn(async move {
                     sf.store(true, Ordering::SeqCst);
                 });
                 assert!(
                     metrics.demoted_queue_depth() > depth_before,
                     "expected over-vruntime group spawn to route directly to the demoted queue (is_mt={is_mt}, vr={:?})",
-                    heavy.vruntime(),
+                    checker_heavy.vruntime(),
                 );
                 (light_task, sibling, sibling_done)
-            })
-            .await
-            .unwrap();
+            });
+
+            // Let `checker` park on `ack_rx`.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+
+            let worker = heavy.spawn(async move {
+                spin_for(Duration::from_millis(15));
+                ack_tx.try_send(()).unwrap();
+                rx.recv().await.unwrap();
+                done_tx.try_send(()).unwrap();
+            });
+
+            let (light_task, sibling, sibling_done) = checker.await.unwrap();
 
             tx.send(()).await.unwrap();
-            ack_rx.recv().await.unwrap();
+            done_rx.recv().await.unwrap();
             worker.await.unwrap();
             light_task.await.unwrap();
             sibling.await.unwrap();
@@ -1008,6 +1017,307 @@ fn task_group_thread_cpu_accounting_bills_demoted_ungrouped_cpu_not_wall() {
             assert!(
                 delta < Duration::from_millis(25),
                 "expected 50ms off-CPU sleep in demoted ungrouped poll to bill ThreadCpu (<< 25ms) rather than wall time (is_mt={is_mt}, v_before={v_before:?}, v_after={v_after:?}, delta={delta:?})"
+            );
+        });
+    }
+}
+
+#[test]
+fn sticky_over_budget_demotion_does_not_starve_ready_polls_before_first_preemption() {
+    // Reproduces the exact zero-cost bootstrap bug with ZERO preemptions
+    // recorded (`PreemptionConfig::new(Soft).with_target_slice(12ms)`):
+    // - Worker 1 anchors `min_vruntime` at 0 by running `light`.
+    // - Worker 0 burns 25 ms in `heavy` without any preemption occurring
+    //   (`last_preempt_ns == 0`).
+    // - A fresh `heavy` sibling enters `DemotedQueue` solely via WFQ
+    //   `try_demote_sticky` while worker 1 remains occupied in `light`.
+    // - Worker 0 must run all 4 x 1 ms = 4 ms of ready tasks within the 12 ms
+    //   configured slice floor BEFORE running the sticky-demoted sibling
+    //   (instead of yielding after 1 poll on `Duration::ZERO`).
+    let cfg = PreemptionConfig::new(tokio::runtime::preempt::protocol::Soft)
+        .with_target_slice(Duration::from_millis(12));
+    let rt = build_rt(true, 2, cfg);
+    let metrics = rt.metrics();
+
+    rt.block_on(async {
+        let handle = tokio::runtime::Handle::current();
+        let heavy = handle.create_task_group(TaskGroupConfig::new().weight(100));
+        let light = handle.create_task_group(TaskGroupConfig::new().weight(100));
+
+        let anchor_started = Arc::new(AtomicBool::new(false));
+        let release_anchor = Arc::new(AtomicBool::new(false));
+
+        // Occupy one worker with `light` (vruntime == 0) so `min_vruntime`
+        // remains anchored at 0 and the other worker exclusively runs the test
+        // sequence below.
+        let started_c = Arc::clone(&anchor_started);
+        let release_c = Arc::clone(&release_anchor);
+        let anchor = light.spawn(async move {
+            started_c.store(true, Ordering::Release);
+            let start = Instant::now();
+            while !release_c.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        while !anchor_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        // Burn 25 ms in `heavy` on the remaining worker with zero preemptions.
+        heavy
+            .spawn(async move {
+                spin_for(Duration::from_millis(25));
+            })
+            .await
+            .unwrap();
+        assert_eq!(metrics.worker_soft_preempt_count(0), 0);
+        assert_eq!(metrics.worker_soft_preempt_count(1), 0);
+
+        let short_completed = Arc::new(AtomicUsize::new(0));
+        let completed_before_demoted = Arc::new(AtomicUsize::new(0));
+
+        // Spawn the ready chain and sticky-demoted sibling from the free worker
+        // so both are enqueued before that worker picks its next turn.
+        let (ready_handles, demoted_sibling, last_rx) = tokio::spawn({
+            let short_completed = Arc::clone(&short_completed);
+            let completed_before_demoted = Arc::clone(&completed_before_demoted);
+            let heavy = heavy.clone();
+            let metrics = metrics.clone();
+            let release_anchor = Arc::clone(&release_anchor);
+            async move {
+                let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+                let mut prev_rx = start_rx;
+                let mut handles = Vec::new();
+                for _ in 0..4 {
+                    let (next_tx, next_rx) = tokio::sync::oneshot::channel::<()>();
+                    let done = Arc::clone(&short_completed);
+                    let rx = prev_rx;
+                    handles.push(tokio::spawn(async move {
+                        let _ = rx.await;
+                        spin_for(Duration::from_millis(1));
+                        done.fetch_add(1, Ordering::SeqCst);
+                        let _ = next_tx.send(());
+                    }));
+                    prev_rx = next_rx;
+                }
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+
+                // Enqueue the ready chain AND a sticky-demoted `heavy` sibling.
+                let _ = start_tx.send(());
+                let done_probe = Arc::clone(&short_completed);
+                let before_probe = Arc::clone(&completed_before_demoted);
+                let release_on_run = Arc::clone(&release_anchor);
+                let demoted_sibling = heavy.spawn(async move {
+                    before_probe.store(done_probe.load(Ordering::SeqCst), Ordering::SeqCst);
+                    release_on_run.store(true, Ordering::Release);
+                });
+                assert!(
+                    metrics.demoted_queue_depth() >= 1,
+                    "expected sticky over-budget sibling to enter DemotedQueue before any preemption"
+                );
+
+                (handles, demoted_sibling, prev_rx)
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = last_rx.await;
+        for h in ready_handles {
+            h.await.unwrap();
+        }
+        demoted_sibling.await.unwrap();
+        release_anchor.store(true, Ordering::Release);
+        anchor.await.unwrap();
+
+        assert_eq!(
+            completed_before_demoted.load(Ordering::SeqCst),
+            4,
+            "expected all 4 x 1ms ready tasks to finish within 12ms slice floor before sticky-demoted sibling ran"
+        );
+    });
+}
+
+#[test]
+fn soft_yield_now_and_signaled_pending_classify_sticky_mlfq_and_promote_on_fast_polls() {
+    for is_mt in [false, true] {
+        let rt = build_rt(is_mt, 1, soft_cfg(4));
+        let metrics = rt.metrics();
+        rt.block_on(async {
+            // 1. Soft-preempted `yield_now()` marks the task sticky `cpu_bound`
+            // and promotes it back to ready after 4 fast polls (< slice / 4).
+            let (tx, mut rx) = mpsc::channel::<()>(8);
+            let (done_tx, mut done_rx) = mpsc::channel::<usize>(8);
+            let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let hog = tokio::spawn(async move {
+                let _ = go_tx.send(());
+                let start = Instant::now();
+                while coop::has_budget_remaining() && start.elapsed() < Duration::from_secs(2) {
+                    spin_for(Duration::from_millis(1));
+                }
+                tokio::task::yield_now().await;
+                done_tx.send(0).await.unwrap();
+
+                for i in 1..=6 {
+                    rx.recv().await.unwrap();
+                    done_tx.send(i).await.unwrap();
+                }
+            });
+
+            // Companion task so work-aware Sysmon sees pending work and signals `hog`.
+            let companion = tokio::spawn(async move {
+                let _ = go_rx.await;
+            });
+            companion.await.unwrap();
+            assert_eq!(done_rx.recv().await, Some(0));
+
+            // Subsequent channel wake must route straight into `DemotedQueue`.
+            tx.send(()).await.unwrap();
+            assert!(
+                metrics.demoted_queue_depth() >= 1,
+                "expected yield_now()-preempted task to be sticky cpu_bound on channel wake (is_mt={is_mt})"
+            );
+            assert_eq!(done_rx.recv().await, Some(1));
+
+            // 4 fast polls decay score 4 -> 3 -> 2 -> 1 -> 0 using the configured
+            // 4 ms slice quantum (threshold = 1 ms).
+            for i in 2..=5 {
+                tx.send(()).await.unwrap();
+                assert_eq!(done_rx.recv().await, Some(i));
+            }
+            tx.send(()).await.unwrap();
+            assert_eq!(
+                metrics.demoted_queue_depth(),
+                0,
+                "expected task to promote back to ready queue after fast polls (is_mt={is_mt})"
+            );
+            assert_eq!(done_rx.recv().await, Some(6));
+            hog.await.unwrap();
+
+            // 2. A task that burns past the soft slice and awaits a channel
+            // (`Poll::Pending`) without calling `yield_now()` or `poll_proceed()`
+            // is also marked sticky `cpu_bound` by `on_pending`.
+            let (tx2, mut rx2) = mpsc::channel::<()>(4);
+            let (ack_tx, mut ack_rx) = mpsc::channel::<()>(4);
+            let (go2_tx, go2_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let io_hog = tokio::spawn(async move {
+                let _ = go2_tx.send(());
+                let start = Instant::now();
+                while coop::has_budget_remaining() && start.elapsed() < Duration::from_secs(2) {
+                    spin_for(Duration::from_millis(1));
+                }
+                ack_tx.try_send(()).unwrap();
+                rx2.recv().await.unwrap();
+                ack_tx.try_send(()).unwrap();
+            });
+            let companion2 = tokio::spawn(async move {
+                let _ = go2_rx.await;
+            });
+            companion2.await.unwrap();
+            ack_rx.recv().await.unwrap();
+
+            tx2.send(()).await.unwrap();
+            assert!(
+                metrics.demoted_queue_depth() >= 1,
+                "expected soft-signaled Poll::Pending task to route to demoted queue on next wake (is_mt={is_mt})"
+            );
+            ack_rx.recv().await.unwrap();
+            io_hog.await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn long_demoted_turn_without_yield_now_earns_proportional_ready_budget() {
+    // A demoted task that burns ~50 ms synchronously and exits via channel
+    // `Poll::Pending` (never hitting `yield_now` or `poll_proceed`) must earn
+    // ~50 ms of ready-work budget on this worker via `on_preempted_turn`,
+    // allowing 10 x 2 ms = 20 ms of ready work (4x the 5 ms configured slice)
+    // to finish before the re-woken hog runs again.
+    for is_mt in [false, true] {
+        let rt = build_rt(is_mt, 1, soft_cfg(5));
+        rt.block_on(async {
+            let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+            let (start_chain_tx, start_chain_rx) = tokio::sync::oneshot::channel::<()>();
+            let (resume_hog_tx, mut resume_hog_rx) = mpsc::channel::<()>(4);
+
+            let ready_completed = Arc::new(AtomicUsize::new(0));
+            let completed_before_hog = Arc::new(AtomicUsize::new(0));
+
+            let mut prev_rx = start_chain_rx;
+            let mut ready_handles = Vec::new();
+            for idx in 0..10 {
+                let (next_tx, next_rx) = tokio::sync::oneshot::channel::<()>();
+                let done = Arc::clone(&ready_completed);
+                let wake_hog = if idx == 0 {
+                    Some(resume_hog_tx.clone())
+                } else {
+                    None
+                };
+                let rx = prev_rx;
+                ready_handles.push(tokio::spawn(async move {
+                    let _ = rx.await;
+                    if let Some(tx) = wake_hog {
+                        // Re-wake sticky `cpu_bound` hog straight into
+                        // `DemotedQueue` while the ready chain still has ~20 ms
+                        // of work remaining.
+                        let _ = tx.try_send(());
+                    }
+                    spin_for(Duration::from_millis(2));
+                    done.fetch_add(1, Ordering::SeqCst);
+                    let _ = next_tx.send(());
+                }));
+                prev_rx = next_rx;
+            }
+
+            // Park all ready-chain tasks before starting the hog.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            let done_for_hog = Arc::clone(&ready_completed);
+            let before_for_hog = Arc::clone(&completed_before_hog);
+            let hog = tokio::spawn(async move {
+                // Phase 1: enter `DemotedQueue` and acquire sticky `cpu_bound`.
+                let _ = go_tx.send(());
+                let start = Instant::now();
+                while coop::has_budget_remaining() && start.elapsed() < Duration::from_secs(2) {
+                    spin_for(Duration::from_millis(1));
+                }
+                tokio::task::yield_now().await;
+
+                // Phase 2: running from `DemotedQueue` (`from_preempted == true`).
+                // Burn 50 ms synchronously, wake the ready chain, and park on a
+                // channel (`Poll::Pending`, `yielded_demoted == false`).
+                spin_for(Duration::from_millis(50));
+                let _ = start_chain_tx.send(());
+                resume_hog_rx.recv().await.unwrap();
+
+                before_for_hog.store(done_for_hog.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+
+            // Companion task so Sysmon sees pending work in Phase 1, then exits
+            // so the worker immediately runs Phase 2 from `DemotedQueue`.
+            let companion = tokio::spawn(async move {
+                let _ = go_rx.await;
+            });
+            companion.await.unwrap();
+
+            let _ = prev_rx.await;
+            for h in ready_handles {
+                h.await.unwrap();
+            }
+            hog.await.unwrap();
+
+            assert_eq!(
+                completed_before_hog.load(Ordering::SeqCst),
+                10,
+                "expected 50ms demoted turn to earn enough ready budget for all 10 x 2ms ready tasks ahead of re-woken hog (is_mt={is_mt})"
             );
         });
     }

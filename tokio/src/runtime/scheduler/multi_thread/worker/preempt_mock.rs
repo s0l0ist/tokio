@@ -4,7 +4,7 @@
 use super::{Context, Core, Handle, Launch, Notified, Shared};
 
 use crate::loom::sync::Arc;
-use crate::runtime;
+use crate::runtime::{self, Config};
 cfg_taskdump! {
     use crate::runtime::scheduler::inject::InjectQueue;
 }
@@ -43,7 +43,7 @@ pub(super) struct ParkGuard;
 
 impl SharedPreempt {
     #[inline(always)]
-    pub(super) fn new(_size: usize) -> Self {
+    pub(super) fn new(_size: usize, _config: &Config) -> Self {
         Self
     }
 

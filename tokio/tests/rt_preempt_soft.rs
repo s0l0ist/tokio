@@ -2642,3 +2642,217 @@ fn block_in_place_clears_stale_lifo_hint_on_handoff() {
         .unwrap();
     });
 }
+
+#[test]
+fn soft_preempted_yield_now_routes_to_demoted_queue_and_respects_unconstrained() {
+    for is_mt in [false, true] {
+        // 1. Sysmon soft-preemption + `tokio::task::yield_now()` routes the
+        // hog straight into the demoted queue so a chain of short ready tasks
+        // drains before the hog resumes.
+        let rt = if is_mt {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .preemption(soft_cfg(4))
+                .build()
+                .unwrap()
+        } else {
+            Builder::new_current_thread()
+                .preemption(soft_cfg(4))
+                .build()
+                .unwrap()
+        };
+
+        let metrics = rt.metrics();
+        let short_completed = Arc::new(AtomicUsize::new(0));
+        let observed_demoted = Arc::new(AtomicUsize::new(0));
+        let completed_before_hog = Arc::new(AtomicUsize::new(0));
+
+        let done_out = Arc::clone(&completed_before_hog);
+        let depth_out = Arc::clone(&observed_demoted);
+        rt.block_on(async move {
+            let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut prev_rx = start_rx;
+            let mut handles = Vec::new();
+            for idx in 0..32 {
+                let (next_tx, next_rx) = tokio::sync::oneshot::channel::<()>();
+                let done = Arc::clone(&short_completed);
+                let depth_probe = Arc::clone(&observed_demoted);
+                let m = metrics.clone();
+                let rx = prev_rx;
+                handles.push(tokio::spawn(async move {
+                    let _ = rx.await;
+                    if idx == 0 {
+                        depth_probe.store(m.demoted_queue_depth(), Ordering::SeqCst);
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                    let _ = next_tx.send(());
+                }));
+                prev_rx = next_rx;
+            }
+
+            for _ in 0..8 {
+                task::yield_now().await;
+            }
+
+            let done_for_hog = Arc::clone(&short_completed);
+            let before_for_hog = Arc::clone(&completed_before_hog);
+            let hog = tokio::spawn(async move {
+                let _ = start_tx.send(());
+                let start = Instant::now();
+                while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_secs(2) {
+                    spin_for(Duration::from_millis(1));
+                }
+                assert!(
+                    CurrentSlot.is_requested(),
+                    "expected Sysmon soft preemption before yield_now (is_mt={is_mt})"
+                );
+                task::yield_now().await;
+                before_for_hog.store(done_for_hog.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+
+            let _ = prev_rx.await;
+            for h in handles {
+                h.await.unwrap();
+            }
+            hog.await.unwrap();
+        });
+
+        assert!(
+            depth_out.load(Ordering::SeqCst) >= 1,
+            "expected soft-preempted yield_now() to enqueue into demoted queue (is_mt={is_mt})"
+        );
+        assert_eq!(
+            done_out.load(Ordering::SeqCst),
+            32,
+            "expected all 32 ready tasks to drain ahead of yield_now()-demoted hog (is_mt={is_mt})"
+        );
+
+        // 2. Custom `Gate` (`Signal`) + `yield_now()` (without calling
+        // `coop::poll_proceed`) must latch and demote, while `unconstrained`
+        // must bypass demotion.
+        let sig = Arc::new(Signal::new());
+        let gate_rt = if is_mt {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .preemption(with_poll_demotion(
+                    PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)),
+                    8,
+                ))
+                .build()
+                .unwrap()
+        } else {
+            Builder::new_current_thread()
+                .preemption(with_poll_demotion(
+                    PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)),
+                    8,
+                ))
+                .build()
+                .unwrap()
+        };
+        let gate_metrics = gate_rt.metrics();
+        let gate_depth = Arc::new(AtomicUsize::new(0));
+        let unconstrained_depth = Arc::new(AtomicUsize::new(usize::MAX));
+        let gd_out = Arc::clone(&gate_depth);
+        let ud_out = Arc::clone(&unconstrained_depth);
+
+        gate_rt.block_on(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let m = gate_metrics.clone();
+            let sig_obs = Arc::clone(&sig);
+            let obs = tokio::spawn(async move {
+                let _ = rx.await;
+                sig_obs.clear();
+                gate_depth.store(m.demoted_queue_depth(), Ordering::SeqCst);
+            });
+            for _ in 0..4 {
+                task::yield_now().await;
+            }
+            sig.request();
+            let hog = tokio::spawn(async move {
+                let _ = tx.send(());
+                task::yield_now().await;
+            });
+            obs.await.unwrap();
+            hog.await.unwrap();
+
+            // `unconstrained` must NOT route `yield_now()` into `demoted`.
+            let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+            let m2 = gate_metrics.clone();
+            let sig_obs2 = Arc::clone(&sig);
+            let obs2 = tokio::spawn(async move {
+                let _ = rx2.await;
+                sig_obs2.clear();
+                unconstrained_depth.store(m2.demoted_queue_depth(), Ordering::SeqCst);
+            });
+            for _ in 0..4 {
+                task::yield_now().await;
+            }
+            sig.request();
+            let unc = tokio::spawn(async move {
+                let _ = tx2.send(());
+                task::unconstrained(task::yield_now()).await;
+            });
+            obs2.await.unwrap();
+            unc.await.unwrap();
+        });
+
+        assert!(
+            gd_out.load(Ordering::SeqCst) >= 1,
+            "expected custom Signal gate to latch and demote yield_now() (is_mt={is_mt})"
+        );
+        assert_eq!(
+            ud_out.load(Ordering::SeqCst),
+            0,
+            "expected unconstrained yield_now() to bypass demotion (is_mt={is_mt})"
+        );
+    }
+}
+
+#[test]
+fn soft_preempted_root_future_yield_now_demotes_on_current_thread() {
+    let rt = Builder::new_current_thread()
+        .preemption(soft_cfg(4))
+        .build()
+        .unwrap();
+
+    let completed = Arc::new(AtomicUsize::new(0));
+    let completed_before_root = rt.block_on(async {
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut prev_rx = start_rx;
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let (next_tx, next_rx) = tokio::sync::oneshot::channel::<()>();
+            let done = Arc::clone(&completed);
+            let rx = prev_rx;
+            handles.push(tokio::spawn(async move {
+                let _ = rx.await;
+                done.fetch_add(1, Ordering::SeqCst);
+                let _ = next_tx.send(());
+            }));
+            prev_rx = next_rx;
+        }
+        for _ in 0..6 {
+            task::yield_now().await;
+        }
+
+        let _ = start_tx.send(());
+        let start = Instant::now();
+        while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_secs(2) {
+            spin_for(Duration::from_millis(1));
+        }
+        assert!(CurrentSlot.is_requested(), "expected root soft preemption");
+        task::yield_now().await;
+
+        let before = completed.load(Ordering::SeqCst);
+        let _ = prev_rx.await;
+        for h in handles {
+            h.await.unwrap();
+        }
+        before
+    });
+
+    assert_eq!(
+        completed_before_root, 16,
+        "expected soft-preempted root yield_now() to demote root and drain all 16 ready tasks first"
+    );
+}

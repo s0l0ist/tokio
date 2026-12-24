@@ -10,6 +10,7 @@ cfg_taskdump! {
     use crate::runtime::scheduler::inject::InjectQueue;
 }
 use crate::runtime::scheduler::preempt::SchedulerPreempt;
+use crate::runtime::Config;
 #[cfg(all(tokio_unstable, feature = "time"))]
 use crate::runtime::TimerFlavor;
 #[cfg(feature = "preempt-hard")]
@@ -224,9 +225,9 @@ pub(in super::super::super) struct SharedPreempt {
 }
 
 impl SharedPreempt {
-    pub(in super::super) fn new(size: usize) -> Self {
+    pub(in super::super) fn new(size: usize, config: &Config) -> Self {
         Self {
-            core: SchedulerPreempt::new(size),
+            core: SchedulerPreempt::new(size, config),
             driver_poll: DriverPollCoalescer::new(),
         }
     }
@@ -440,7 +441,7 @@ impl Handle {
             group: Arc<crate::runtime::task_group::TaskGroupInner>,
         ) -> crate::task::JoinHandle<F::Output>
         where
-            F: std::future::Future + Send + 'static,
+            F: crate::future::Future + Send + 'static,
             F::Output: Send + 'static,
         {
             let (handle, notified) = crate::runtime::scheduler::preempt::bind_task_in_group(

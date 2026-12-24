@@ -46,6 +46,17 @@ pub async fn yield_now() {
 
         yielded = true;
 
+        // When soft preemption is active on this poll, wake directly so the
+        // task harness invokes `Schedule::yield_now` (and `current_thread`
+        // `finish_root` observes `woken`) while soft preemption is still
+        // latched, routing the task into the demoted queue instead of
+        // deferring until outside the poll.
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        if crate::task::coop::should_preempt() {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+
         // Don't wake the task immediately, as that would push it right back
         // onto the run queue and it could be polled again before other tasks
         // or the IO/timer driver get a chance to run. Instead, hand the waker

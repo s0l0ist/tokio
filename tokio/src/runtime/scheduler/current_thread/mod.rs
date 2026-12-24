@@ -175,6 +175,7 @@ impl CurrentThread {
 
         let schedule_latency_start = config.track_task_schedule_latency.then(Instant::now);
 
+        let preempt = preempt::SharedPreempt::new(&config);
         let handle = Arc::new(Handle {
             name,
             task_hooks: TaskHooks {
@@ -194,7 +195,7 @@ impl CurrentThread {
                 scheduler_metrics: SchedulerMetrics::new(),
                 worker_metrics,
                 schedule_latency_start,
-                preempt: preempt::SharedPreempt::new(),
+                preempt,
             },
             driver: driver_handle,
             blocking_spawner,

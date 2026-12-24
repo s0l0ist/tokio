@@ -6,6 +6,7 @@ use super::{Context, Core, Handle, Notified};
 use crate::loom::sync::Arc;
 use crate::runtime::scheduler::Defer;
 use crate::runtime::task::Schedule;
+use crate::runtime::Config;
 use crate::util::WakerRef;
 
 cfg_taskdump! {
@@ -25,7 +26,7 @@ pub(super) struct ParkGuard;
 
 impl SharedPreempt {
     #[inline(always)]
-    pub(super) fn new() -> Self {
+    pub(super) fn new(_config: &Config) -> Self {
         Self
     }
 

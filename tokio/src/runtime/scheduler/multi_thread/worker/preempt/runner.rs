@@ -385,7 +385,7 @@ impl<'cx> WorkerDriver<'cx> for PreemptDriver<'cx, '_, '_> {
         just_polled_driver: bool,
     ) -> ControlFlow<(), TurnStep> {
         if self.turn.queue().is_empty() && !self.has_demoted() {
-            self.turn.invalidate_clock();
+            self.turn.on_idle();
             return ControlFlow::Continue(TurnStep::Continue(core));
         }
 

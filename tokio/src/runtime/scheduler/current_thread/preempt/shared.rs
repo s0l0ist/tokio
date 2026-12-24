@@ -6,6 +6,7 @@ use crate::runtime::metrics::ScheduleLatencyInstant;
 use crate::runtime::preempt::{ActivityParkGuard, PreemptContext, SlotHints};
 use crate::runtime::scheduler::preempt::SchedulerPreempt;
 use crate::runtime::task::Schedule;
+use crate::runtime::Config;
 use crate::task::coop;
 
 cfg_taskdump! {
@@ -24,9 +25,9 @@ pub(in super::super) struct SharedPreempt {
 }
 
 impl SharedPreempt {
-    pub(in super::super) fn new() -> Self {
+    pub(in super::super) fn new(config: &Config) -> Self {
         Self {
-            core: SchedulerPreempt::new(1),
+            core: SchedulerPreempt::new(1, config),
             demoted_this_poll: AtomicBool::new(false),
         }
     }
@@ -165,7 +166,7 @@ impl Handle {
             group: Arc<crate::runtime::task_group::TaskGroupInner>,
         ) -> crate::task::JoinHandle<F::Output>
         where
-            F: std::future::Future + Send + 'static,
+            F: crate::future::Future + Send + 'static,
             F::Output: Send + 'static,
         {
             let (handle, notified) = crate::runtime::scheduler::preempt::bind_task_in_group(

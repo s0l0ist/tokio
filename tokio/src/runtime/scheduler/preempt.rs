@@ -177,10 +177,14 @@ pub(super) struct SchedulerPreempt<S: Schedule> {
 }
 
 impl<S: Schedule> SchedulerPreempt<S> {
-    pub(super) fn new(worker_count: usize) -> Self {
+    pub(super) fn new(worker_count: usize, config: &Config) -> Self {
+        let mut demoted = DemotedQueue::new(S::new_queue(), worker_count);
+        if let Some(ref preempt_cfg) = config.preemption {
+            demoted = demoted.with_slice_quantum(preempt_cfg.target_slice());
+        }
         Self {
             host: OnceLock::new(),
-            demoted: DemotedQueue::new(S::new_queue(), worker_count),
+            demoted,
         }
     }
 
@@ -367,6 +371,11 @@ impl<'pw, 'slot, E: SuspendedEntryGroup> PreemptTurnState<'pw, 'slot, E> {
     #[inline]
     pub(super) fn invalidate_clock(&mut self) {
         self.inner.clock_mut().invalidate();
+    }
+
+    #[inline]
+    pub(super) fn on_idle(&mut self) {
+        self.inner.on_idle();
     }
 
     #[inline]
@@ -598,7 +607,7 @@ cfg_preempt_fair! {
         group: crate::loom::sync::Arc<crate::runtime::task_group::TaskGroupInner>,
     ) -> (crate::task::JoinHandle<F::Output>, Option<Notified<S>>)
     where
-        F: std::future::Future + Send + 'static,
+        F: crate::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
         let (handle, notified) = owned.bind_with_group(future, scheduler, id, spawned_at, group);
@@ -626,7 +635,7 @@ impl super::Handle {
             group: crate::loom::sync::Arc<crate::runtime::task_group::TaskGroupInner>,
         ) -> crate::task::JoinHandle<F::Output>
         where
-            F: std::future::Future + Send + 'static,
+            F: crate::future::Future + Send + 'static,
             F::Output: Send + 'static,
         {
             match self {

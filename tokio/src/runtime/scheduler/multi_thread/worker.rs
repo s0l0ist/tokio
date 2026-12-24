@@ -339,6 +339,7 @@ pub(super) fn create(
     let schedule_latency_start = config.track_task_schedule_latency.then(Instant::now);
 
     let remotes_len = remotes.len();
+    let preempt = preempt::SharedPreempt::new(size, &config);
     let handle = Arc::new(Handle {
         name,
         task_hooks: TaskHooks::from_config(&config),
@@ -359,7 +360,7 @@ pub(super) fn create(
             worker_metrics: worker_metrics.into_boxed_slice(),
             schedule_latency_start,
             _counters: Counters,
-            preempt: preempt::SharedPreempt::new(size),
+            preempt,
         },
         driver: driver_handle,
         blocking_spawner,

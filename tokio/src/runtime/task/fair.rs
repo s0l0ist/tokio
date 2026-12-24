@@ -185,13 +185,13 @@ impl PollGuard {
 
 #[inline]
 pub(super) fn on_pending<S: Schedule>(header: &Header, scheduler: &S, start: MlfqStart) {
-    if let Some(start) = start.0 {
-        if !crate::task::coop::was_preempted() {
-            let fast_threshold = scheduler.fast_poll_threshold();
-            header
-                .fair
-                .maybe_decay_cpu_score(start.elapsed(), fast_threshold);
-        }
+    if crate::task::coop::was_preempted() {
+        header.fair.mark_cpu_bound();
+    } else if let Some(start) = start.0 {
+        let fast_threshold = scheduler.fast_poll_threshold();
+        header
+            .fair
+            .maybe_decay_cpu_score(start.elapsed(), fast_threshold);
     }
 }
 

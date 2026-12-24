@@ -539,7 +539,7 @@ impl<'w, 'fut: 'w, F: Future> BlockOnDriver<F::Output> for PreemptBlockOn<'_, 'w
             };
         }
 
-        self.turn.invalidate_clock();
+        self.turn.on_idle();
         BlockOnStep::Continue(core)
     }
 
