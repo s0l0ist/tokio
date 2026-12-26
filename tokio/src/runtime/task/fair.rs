@@ -7,11 +7,10 @@ use super::Schedule;
 use crate::loom::cell::UnsafeCell;
 use crate::loom::sync::Arc;
 use crate::runtime::context;
-use crate::runtime::task_group::{TaskGroupInner, TaskGroupSlot};
+use crate::runtime::preempt::task_group::{TaskGroupInner, TaskGroupSlot};
 
 use preempt_sched::mlfq::{MlfqConfig, MlfqScore};
 
-use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 /// Fair-scheduling metadata embedded in `task::Header`.
@@ -82,51 +81,13 @@ pub(in super::super) struct GroupHandle(Option<Arc<TaskGroupInner>>);
 
 impl GroupHandle {
     #[inline]
-    fn from_header(header: &Header) -> Self {
-        Self(header.fair.group().cloned())
+    pub(in super::super) fn from_arc(group: Option<&Arc<TaskGroupInner>>) -> Self {
+        Self(group.cloned())
     }
 
     #[inline]
     pub(in super::super) fn as_arc(&self) -> Option<&Arc<TaskGroupInner>> {
         self.0.as_ref()
-    }
-}
-
-/// Non-owning pointer to a live `Header` captured before polling a task so
-/// `Outcome::Suspended` can mark it CPU-bound while its `LocalNotified` stays
-/// frozen on the suspended stack. Zero-sized when `feature = "preempt-hard"` is
-/// disabled.
-#[derive(Clone, Copy)]
-pub(in super::super) struct LiveHeader(#[cfg(feature = "preempt-hard")] Option<NonNull<Header>>);
-
-impl LiveHeader {
-    #[inline]
-    pub(in super::super) const fn none() -> Self {
-        Self(
-            #[cfg(feature = "preempt-hard")]
-            None,
-        )
-    }
-
-    #[inline]
-    const fn some(_ptr: NonNull<Header>) -> Self {
-        Self(
-            #[cfg(feature = "preempt-hard")]
-            Some(_ptr),
-        )
-    }
-
-    /// Marks the pointed-to `Header` as CPU-bound.
-    ///
-    /// # Safety
-    ///
-    /// When `Some`, the `Header` must still be alive for the duration of this call.
-    #[inline]
-    pub(in super::super) unsafe fn mark_cpu_bound(self) {
-        #[cfg(feature = "preempt-hard")]
-        if let Some(header) = self.0 {
-            unsafe { header.as_ref() }.fair.mark_cpu_bound();
-        }
     }
 }
 
@@ -157,12 +118,24 @@ fn enter_task_group(header: &Header) -> Option<TaskGroupGuard> {
     Some(TaskGroupGuard { prev })
 }
 
-pub(super) struct MlfqStart(Option<Instant>);
+pub(super) struct MlfqStart {
+    start: Option<Instant>,
+    hard_suspended: bool,
+}
 
-/// Poll-scoped RAII guard managing `TaskGroup` TLS and sticky MLFQ poll timing.
+impl MlfqStart {
+    #[inline(always)]
+    fn was_hard_suspended(&self) -> bool {
+        self.hard_suspended
+    }
+}
+
+/// Poll-scoped RAII guard managing `TaskGroup` TLS, hard-suspension tracking,
+/// and sticky MLFQ poll timing.
 pub(super) struct PollGuard {
     group_guard: Option<TaskGroupGuard>,
     mlfq_start: Option<Instant>,
+    prev_hard_suspended: bool,
 }
 
 impl PollGuard {
@@ -170,24 +143,39 @@ impl PollGuard {
     pub(super) fn enter(header: &Header) -> Self {
         let group_guard = enter_task_group(header);
         let mlfq_start = header.fair.is_cpu_bound().then(Instant::now);
+        let prev_hard_suspended = context::replace_poll_hard_suspended(false);
         Self {
             group_guard,
             mlfq_start,
+            prev_hard_suspended,
         }
     }
 
     #[inline]
-    pub(super) fn exit_poll(self) -> MlfqStart {
-        drop(self.group_guard);
-        MlfqStart(self.mlfq_start)
+    pub(super) fn exit_poll(mut self) -> MlfqStart {
+        drop(self.group_guard.take());
+        let hard_suspended = context::replace_poll_hard_suspended(self.prev_hard_suspended);
+        let start = self.mlfq_start;
+        std::mem::forget(self);
+        MlfqStart {
+            start,
+            hard_suspended,
+        }
+    }
+}
+
+impl Drop for PollGuard {
+    #[inline]
+    fn drop(&mut self) {
+        context::replace_poll_hard_suspended(self.prev_hard_suspended);
     }
 }
 
 #[inline]
 pub(super) fn on_pending<S: Schedule>(header: &Header, scheduler: &S, start: MlfqStart) {
-    if crate::task::coop::was_preempted() {
+    if crate::task::coop::was_preempted() || start.was_hard_suspended() {
         header.fair.mark_cpu_bound();
-    } else if let Some(start) = start.0 {
+    } else if let Some(start) = start.start {
         let fast_threshold = scheduler.fast_poll_threshold();
         header
             .fair
@@ -214,10 +202,7 @@ impl<S> super::Notified<S> {
 
 impl<S> super::LocalNotified<S> {
     #[inline]
-    pub(in super::super) fn fair_poll_meta(&self) -> (LiveHeader, GroupHandle) {
-        (
-            LiveHeader::some(self.task.raw.header_ptr()),
-            GroupHandle::from_header(self.task.header()),
-        )
+    pub(in super::super) fn group(&self) -> Option<&Arc<TaskGroupInner>> {
+        self.task.header().fair.group()
     }
 }

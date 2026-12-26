@@ -615,8 +615,7 @@ cfg_rt! {
     }
 
     cfg_preempt_fair! {
-        mod task_group;
-        pub use self::task_group::{TaskGroup, TaskGroupConfig};
+        pub use self::preempt::task_group::{TaskGroup, TaskGroupConfig};
     }
 
     mod task_hooks;

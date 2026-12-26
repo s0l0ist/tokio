@@ -1,13 +1,10 @@
 //! Zero-cost no-op preemption stubs for the `multi_thread` worker scheduler
 //! when preemption is not enabled.
 
-use super::{Context, Core, Handle, Launch, Notified, Shared};
+use super::{Context, Core, Handle, Notified, Shared};
 
 use crate::loom::sync::Arc;
-use crate::runtime::{self, Config};
-cfg_taskdump! {
-    use crate::runtime::scheduler::inject::InjectQueue;
-}
+use crate::runtime::Config;
 
 use std::io;
 use std::time::Duration;
@@ -37,6 +34,40 @@ impl LifoSlot {
     }
 }
 
+pub(super) struct StartupHandshake;
+
+pub(super) struct StartupToken;
+
+impl StartupHandshake {
+    #[inline(always)]
+    pub(super) const fn new(_enabled: bool) -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    pub(super) const fn token(&self) -> StartupToken {
+        StartupToken
+    }
+
+    #[inline(always)]
+    pub(super) fn record_spawned(&mut self) {}
+
+    #[inline(always)]
+    pub(super) fn abort(self) {}
+
+    #[inline(always)]
+    pub(super) fn wait(self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl StartupToken {
+    #[inline(always)]
+    pub(super) const fn none() -> Self {
+        Self
+    }
+}
+
 pub(in super::super) struct SharedPreempt;
 
 pub(super) struct ParkGuard;
@@ -48,8 +79,18 @@ impl SharedPreempt {
     }
 
     #[inline(always)]
-    pub(super) fn start(&self, _handle: &Arc<Handle>, _size: usize) -> io::Result<()> {
+    pub(super) fn start_arc(
+        &self,
+        _handle: &Arc<Handle>,
+        _config: &Config,
+        _worker_capacity: usize,
+    ) -> io::Result<()> {
         Ok(())
+    }
+
+    #[inline(always)]
+    pub(super) fn startup_handshake(&self) -> StartupHandshake {
+        StartupHandshake
     }
 
     #[inline(always)]
@@ -80,12 +121,7 @@ impl SharedPreempt {
     pub(super) fn close_demoted(&self) {}
 
     #[inline(always)]
-    pub(super) fn drain_demoted(&self) {}
-
-    cfg_taskdump! {
-        #[inline(always)]
-        pub(super) fn drain_demoted_into(&self, _dst: &InjectQueue<Arc<Handle>>) {}
-    }
+    pub(super) fn drain_demoted(&self, _on_item: impl FnMut(Notified)) {}
 }
 
 pub(super) struct ContextPreempt;
@@ -115,13 +151,6 @@ pub(super) fn block_in_place_guard() -> BlockInPlaceGuard {
     BlockInPlaceGuard
 }
 
-impl Launch {
-    #[inline(always)]
-    pub(super) fn try_launch_preempt(self, _rt: &runtime::Handle) -> Result<io::Result<()>, Self> {
-        Err(self)
-    }
-}
-
 impl Handle {
     #[inline(always)]
     pub(crate) fn unregister_preempt(&self) {}
@@ -134,7 +163,11 @@ impl Context {
     }
 
     #[inline(always)]
-    pub(super) fn try_run_preempt(&self, core: Box<Core>) -> Option<Box<Core>> {
+    pub(super) fn try_run_preempt(
+        &self,
+        core: Box<Core>,
+        _startup: StartupToken,
+    ) -> Option<Box<Core>> {
         Some(core)
     }
 }

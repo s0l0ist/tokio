@@ -9,11 +9,29 @@ use crate::task::coop;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
+pub(in crate::runtime) enum MaintenanceAction {
+    Skip,
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    DeferOnly {
+        wake_deferred: bool,
+    },
+    ParkYield {
+        wake_deferred: bool,
+    },
+}
+
+pub(super) enum IdleAction {
+    Park,
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    RunPreempted {
+        poll_driver: bool,
+    },
+}
+
+#[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
 pub(super) enum TurnStep {
     Continue(Box<Core>),
-    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     Handled(Box<Core>),
-    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     RunDemoted(Box<Core>, Notified),
 }
 
@@ -29,7 +47,10 @@ pub(super) enum PollStep {
 /// so standard workers ([`PlainDriver`]) and preemptive workers share a single
 /// monomorphized scheduler loop with zero overhead when preemption is inactive.
 pub(super) trait WorkerDriver<'cx> {
-    fn maintenance(&mut self, cx: &'cx Context, core: Box<Core>) -> (Box<Core>, bool);
+    fn maintenance_action(&mut self, cx: &'cx Context, core: &Core) -> MaintenanceAction;
+    fn on_driver_yield(&mut self, core: &Core);
+    fn on_leave_active(&mut self);
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     fn before_ready(&mut self, cx: &'cx Context, core: Box<Core>) -> ControlFlow<(), TurnStep>;
     fn with_task_budget<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R;
     fn poll_once(
@@ -39,12 +60,10 @@ pub(super) trait WorkerDriver<'cx> {
         task_schedule_latency: Option<Duration>,
         is_demoted: bool,
     ) -> ControlFlow<(), (Box<Core>, PollStep)>;
-    fn on_idle(
-        &mut self,
-        cx: &'cx Context,
-        core: Box<Core>,
-        just_polled_driver: bool,
-    ) -> ControlFlow<(), TurnStep>;
+    fn idle_action(&mut self, cx: &'cx Context, just_polled_driver: bool) -> IdleAction;
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    fn on_idle_preempted(&mut self, cx: &'cx Context, core: Box<Core>) -> ControlFlow<(), TurnStep>;
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     fn on_shutdown(&mut self, cx: &'cx Context, core: Box<Core>) -> Option<Box<Core>>;
 }
 
@@ -52,10 +71,23 @@ pub(super) struct PlainDriver;
 
 impl<'cx> WorkerDriver<'cx> for PlainDriver {
     #[inline(always)]
-    fn maintenance(&mut self, cx: &'cx Context, core: Box<Core>) -> (Box<Core>, bool) {
-        (cx.maintenance(core), false)
+    fn maintenance_action(&mut self, cx: &'cx Context, core: &Core) -> MaintenanceAction {
+        if core.tick % cx.worker.handle.shared.config.event_interval == 0 {
+            MaintenanceAction::ParkYield {
+                wake_deferred: true,
+            }
+        } else {
+            MaintenanceAction::Skip
+        }
     }
 
+    #[inline(always)]
+    fn on_driver_yield(&mut self, _core: &Core) {}
+
+    #[inline(always)]
+    fn on_leave_active(&mut self) {}
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     #[inline(always)]
     fn before_ready(&mut self, _cx: &'cx Context, core: Box<Core>) -> ControlFlow<(), TurnStep> {
         ControlFlow::Continue(TurnStep::Continue(core))
@@ -96,15 +128,21 @@ impl<'cx> WorkerDriver<'cx> for PlainDriver {
     }
 
     #[inline(always)]
-    fn on_idle(
+    fn idle_action(&mut self, _cx: &'cx Context, _just_polled_driver: bool) -> IdleAction {
+        IdleAction::Park
+    }
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    #[inline(always)]
+    fn on_idle_preempted(
         &mut self,
         _cx: &'cx Context,
         core: Box<Core>,
-        _just_polled_driver: bool,
     ) -> ControlFlow<(), TurnStep> {
         ControlFlow::Continue(TurnStep::Continue(core))
     }
 
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     #[inline(always)]
     fn on_shutdown(&mut self, _cx: &'cx Context, core: Box<Core>) -> Option<Box<Core>> {
         Some(core)

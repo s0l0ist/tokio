@@ -9,35 +9,37 @@ use std::pin::Pin;
 use std::task::Poll::{Pending, Ready};
 use std::time::Duration;
 
-pub(super) enum BlockOnStep<O> {
-    Continue(Box<Core>),
+pub(super) enum BlockOnIdleAction {
+    Park,
     #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-    ContinueInner(Box<Core>),
-    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-    ContinueOuter(Box<Core>),
-    #[cfg_attr(
-        not(all(tokio_unstable, feature = "preempt", not(loom))),
-        allow(dead_code)
-    )]
-    Done(Box<Core>, Option<O>),
+    RunPreempted {
+        poll_driver: bool,
+    },
 }
 
 /// Strategy trait parameterizing [`Context::block_on_loop`] so standard
 /// `block_on` calls ([`PlainBlockOn`]) and preemptive `block_on` calls share a
 /// single monomorphized scheduler loop.
 pub(super) trait BlockOnDriver<O> {
-    fn on_outer_start(&mut self, context: &Context, core: Box<Core>) -> Box<Core>;
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    fn take_driver_poll_request(&mut self) -> bool;
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    fn clear_driver_poll_request(&mut self);
+    fn on_driver_yield(&mut self);
+    fn on_outer_start(&mut self, core: &Core);
     fn can_poll_root(&mut self, context: &Context, core: &Core) -> bool;
     fn poll_root(&mut self, context: &Context, core: Box<Core>) -> (Box<Core>, Option<O>);
-    fn before_ready_task(&mut self, context: &Context, core: Box<Core>) -> BlockOnStep<O>;
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    fn can_poll_ready(&self) -> bool;
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    fn run_next_preempted(&mut self, context: &Context, core: Box<Core>) -> (Box<Core>, Option<O>);
     fn poll_ready_task(
         &mut self,
         context: &Context,
         task: LocalNotified<Arc<Handle>>,
         core: Box<Core>,
     ) -> Box<Core>;
-    fn on_idle(&mut self, context: &Context, core: Box<Core>) -> BlockOnStep<O>;
-    fn on_event_interval_end(&mut self, context: &Context, core: Box<Core>) -> Box<Core>;
+    fn idle_action(&mut self, just_polled_driver: bool) -> BlockOnIdleAction;
     fn finish(self, context: &Context, core: Box<Core>, out: Option<O>) -> (Box<Core>, Option<O>);
 }
 
@@ -47,10 +49,21 @@ pub(super) struct PlainBlockOn<'ctx, 'w, 'fut, F> {
 }
 
 impl<F: Future> BlockOnDriver<F::Output> for PlainBlockOn<'_, '_, '_, F> {
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     #[inline(always)]
-    fn on_outer_start(&mut self, _context: &Context, core: Box<Core>) -> Box<Core> {
-        core
+    fn take_driver_poll_request(&mut self) -> bool {
+        false
     }
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    #[inline(always)]
+    fn clear_driver_poll_request(&mut self) {}
+
+    #[inline(always)]
+    fn on_driver_yield(&mut self) {}
+
+    #[inline(always)]
+    fn on_outer_start(&mut self, _core: &Core) {}
 
     #[inline(always)]
     fn can_poll_root(&mut self, _context: &Context, _core: &Core) -> bool {
@@ -70,9 +83,20 @@ impl<F: Future> BlockOnDriver<F::Output> for PlainBlockOn<'_, '_, '_, F> {
         (core, out)
     }
 
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     #[inline(always)]
-    fn before_ready_task(&mut self, _context: &Context, core: Box<Core>) -> BlockOnStep<F::Output> {
-        BlockOnStep::Continue(core)
+    fn can_poll_ready(&self) -> bool {
+        true
+    }
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    #[inline(always)]
+    fn run_next_preempted(
+        &mut self,
+        _context: &Context,
+        _core: Box<Core>,
+    ) -> (Box<Core>, Option<F::Output>) {
+        unreachable!("PlainBlockOn never schedules preempted tasks")
     }
 
     #[inline(always)]
@@ -86,13 +110,8 @@ impl<F: Future> BlockOnDriver<F::Output> for PlainBlockOn<'_, '_, '_, F> {
     }
 
     #[inline(always)]
-    fn on_idle(&mut self, _context: &Context, core: Box<Core>) -> BlockOnStep<F::Output> {
-        BlockOnStep::Continue(core)
-    }
-
-    #[inline(always)]
-    fn on_event_interval_end(&mut self, _context: &Context, core: Box<Core>) -> Box<Core> {
-        core
+    fn idle_action(&mut self, _just_polled_driver: bool) -> BlockOnIdleAction {
+        BlockOnIdleAction::Park
     }
 
     #[inline(always)]

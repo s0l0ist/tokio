@@ -5,61 +5,43 @@ use crate::loom::preempt::defer::DeferGuard;
 use crate::loom::preempt::slot::CurrentExemptGuard;
 use crate::runtime::preempt::OwnedActivityParkGuard;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+/// Lifecycle of this worker thread's `Core` across `block_in_place` handoffs.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum HandoffState {
+    /// This worker owns its `Core` and shared per-worker preemption slots.
+    Attached,
+    /// `block_in_place` temporarily published `Core` for a replacement worker;
+    /// if reclaimed, shared slots must be re-synced before resuming normal work.
+    HandedOff,
+    /// A replacement worker permanently claimed `Core`; keep this exiting
+    /// thread exempt and deferred until `try_run_preempt` finishes unwinding.
+    Lost,
+}
+
+struct LostCoreGuards {
+    // Field drop order: release exempt -> release defer.
+    _exempt: CurrentExemptGuard,
+    _defer: DeferGuard,
+}
 
 /// Thread-local preemption state stored inside `multi_thread::worker::Context`.
 pub(in super::super) struct ContextPreempt {
     /// Whether this worker thread has already parked its preemption `Activity`
     /// inside an enclosing `block_in_place` call.
     parked: Cell<bool>,
-    /// Held once `block_in_place` loses `Core` to a replacement thread so the
-    /// remainder of the current poll on this exiting worker thread neither
-    /// hard-suspends nor triggers redundant preemption.
-    core_lost: Cell<Option<(CurrentExemptGuard, DeferGuard)>>,
-    /// Set right before `block_in_place` publishes `Core` to a replacement
-    /// worker so this thread avoids overwriting the replacement's shared
-    /// per-worker fair/suspended slots on exit, and re-syncs if it reclaims
-    /// `Core`.
-    core_handed_off: Cell<bool>,
-    /// Set by `SharedPreempt::try_schedule_demoted` when the task currently
-    /// polled on this worker yields into the demoted queue.
-    demoted_this_poll: Cell<bool>,
-    /// Suppresses `Context::after_park`'s deferred-waker flush during a
-    /// preemption-triggered zero-timeout maintenance poll.
-    skip_defer_wake: Cell<bool>,
+    handoff: Cell<HandoffState>,
+    lost_guards: RefCell<Option<LostCoreGuards>>,
 }
 
 impl ContextPreempt {
     pub(in super::super) fn new() -> Self {
         Self {
             parked: Cell::new(false),
-            core_lost: Cell::new(None),
-            core_handed_off: Cell::new(false),
-            demoted_this_poll: Cell::new(false),
-            skip_defer_wake: Cell::new(false),
+            handoff: Cell::new(HandoffState::Attached),
+            lost_guards: RefCell::new(None),
         }
-    }
-
-    pub(super) fn without_defer_wake<R>(&self, f: impl FnOnce() -> R) -> R {
-        struct Reset<'a>(&'a Cell<bool>, bool);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.1);
-            }
-        }
-        let prev = self.skip_defer_wake.replace(true);
-        let _reset = Reset(&self.skip_defer_wake, prev);
-        f()
-    }
-
-    #[inline]
-    pub(super) fn mark_demoted(&self) {
-        self.demoted_this_poll.set(true);
-    }
-
-    #[inline]
-    pub(super) fn take_demoted(&self) -> bool {
-        self.demoted_this_poll.replace(false)
     }
 
     /// Detaches this worker thread's shared per-worker preemption state
@@ -68,7 +50,7 @@ impl ContextPreempt {
     /// `Core` for a replacement thread sharing `worker_index`.
     pub(in super::super) fn before_core_handoff(&self, shared: &Shared, worker_index: usize) {
         if shared.preempt.is_enabled() {
-            self.core_handed_off.set(true);
+            self.handoff.set(HandoffState::HandedOff);
             crate::runtime::context::clear_preempt_hint(crate::runtime::preempt::HINT_LIFO);
             shared.preempt.detach_worker(worker_index);
             #[cfg(feature = "preempt-hard")]
@@ -77,27 +59,33 @@ impl ContextPreempt {
     }
 
     #[inline]
-    pub(super) fn core_handed_off(&self) -> bool {
-        self.core_handed_off.get()
+    pub(super) fn is_attached(&self) -> bool {
+        self.handoff.get() == HandoffState::Attached
     }
 
     #[inline]
-    pub(super) fn take_core_handed_off(&self) -> bool {
-        self.core_handed_off.replace(false)
+    pub(super) fn take_reclaimed_handoff(&self) -> bool {
+        if self.handoff.get() == HandoffState::HandedOff {
+            self.handoff.set(HandoffState::Attached);
+            true
+        } else {
+            false
+        }
     }
 
     pub(in super::super) fn on_core_lost(&self, shared: &SharedPreempt) {
         if shared.is_enabled() {
-            self.core_lost.set(Some((
-                crate::loom::preempt::slot::exempt_guard(),
-                crate::loom::preempt::defer::guard(),
-            )));
+            self.handoff.set(HandoffState::Lost);
+            *self.lost_guards.borrow_mut() = Some(LostCoreGuards {
+                _exempt: crate::loom::preempt::slot::exempt_guard(),
+                _defer: crate::loom::preempt::defer::guard(),
+            });
         }
     }
 
-    pub(super) fn clear_core_lost(&self) {
-        self.core_lost.set(None);
-        self.core_handed_off.set(false);
+    pub(super) fn reset_handoff(&self) {
+        self.handoff.set(HandoffState::Attached);
+        *self.lost_guards.borrow_mut() = None;
     }
 
     fn try_mark_parked(&self, shared: &SharedPreempt) -> bool {
@@ -163,12 +151,10 @@ pub(in super::super) fn block_in_place_guard() -> BlockInPlaceGuard {
 
 impl Context {
     pub(in super::super) fn after_park(&self) {
-        if !self.preempt.skip_defer_wake.get() {
-            self.wake_deferred_after_park();
-        }
+        self.wake_deferred_after_park();
     }
 
-    pub(super) fn wake_deferred_after_park(&self) {
+    pub(in super::super) fn wake_deferred_after_park(&self) {
         struct RestoreLifo<'a>(&'a Context, Option<bool>);
         impl Drop for RestoreLifo<'_> {
             fn drop(&mut self) {

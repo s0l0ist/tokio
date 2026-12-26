@@ -2,7 +2,7 @@ use super::OwnedTasks;
 use crate::future::Future;
 use crate::loom::sync::Arc;
 use crate::runtime::task::{Id, JoinHandle, Notified, Schedule, SpawnLocation};
-use crate::runtime::task_group::TaskGroupInner;
+use crate::runtime::preempt::task_group::TaskGroupInner;
 
 impl<S: 'static> OwnedTasks<S> {
     /// Binds the provided task to this `OwnedTasks` instance, attaching a

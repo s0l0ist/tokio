@@ -94,8 +94,6 @@ use crate::runtime::context;
 cfg_preempt! {
     mod preempt;
     pub(crate) use self::preempt::{should_preempt, was_preempted};
-    #[cfg(feature = "rt-multi-thread")]
-    pub(crate) use self::preempt::BurstBudget;
 }
 
 cfg_not_preempt! {
@@ -124,7 +122,7 @@ impl Budget {
     ///
     /// Note that as more yield points are added in the ecosystem, this value
     /// will probably also have to be raised.
-    const fn initial() -> Budget {
+    pub(crate) const fn initial() -> Budget {
         Budget(Some(128))
     }
 
@@ -133,8 +131,45 @@ impl Budget {
         Budget(None)
     }
 
-    fn has_remaining(self) -> bool {
+    pub(crate) fn has_remaining(self) -> bool {
         self.0.is_none_or(|budget| budget > 0)
+    }
+
+    /// Runs `f` with this budget, returning both `f`'s output and the remaining
+    /// budget while restoring the outer budget in a single exit TLS touch (and
+    /// safely on unwind).
+    #[cfg(all(tokio_unstable, feature = "preempt", feature = "rt-multi-thread", not(loom)))]
+    #[inline(always)]
+    pub(crate) fn run_returning_remaining<R>(self, f: impl FnOnce() -> R) -> (R, Self) {
+        let guard = BudgetResetGuard::enter(self);
+        let ret = f();
+        let remaining = guard
+            .map(BudgetResetGuard::finish)
+            .unwrap_or(Budget::unconstrained());
+        (ret, remaining)
+    }
+}
+
+struct BudgetResetGuard(Budget);
+
+impl Drop for BudgetResetGuard {
+    fn drop(&mut self) {
+        let _ = context::budget(|cell| cell.set(self.0));
+    }
+}
+
+impl BudgetResetGuard {
+    #[inline(always)]
+    fn enter(budget: Budget) -> Result<Self, crate::loom::thread::AccessError> {
+        context::budget(|cell| Self(cell.replace(budget)))
+    }
+
+    #[cfg(all(tokio_unstable, feature = "preempt", feature = "rt-multi-thread", not(loom)))]
+    #[inline(always)]
+    fn finish(self) -> Budget {
+        let prev = self.0;
+        std::mem::forget(self);
+        context::budget(|cell| cell.replace(prev)).unwrap_or(Budget::unconstrained())
     }
 }
 
@@ -154,25 +189,8 @@ pub(crate) fn with_unconstrained<R>(f: impl FnOnce() -> R) -> R {
 
 #[inline(always)]
 fn with_budget<R>(budget: Budget, f: impl FnOnce() -> R) -> R {
-    struct ResetGuard {
-        prev: Budget,
-    }
-
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            let _ = context::budget(|cell| {
-                cell.set(self.prev);
-            });
-        }
-    }
-
     #[allow(unused_variables)]
-    let maybe_guard = context::budget(|cell| {
-        let prev = cell.get();
-        cell.set(budget);
-
-        ResetGuard { prev }
-    });
+    let maybe_guard = BudgetResetGuard::enter(budget);
 
     // The function is called regardless even if the budget is not successfully
     // set due to the thread-local being destroyed.

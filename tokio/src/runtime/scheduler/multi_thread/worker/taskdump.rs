@@ -38,7 +38,7 @@ impl Handle {
         let owned = &self.shared.owned;
         let mut local = self.shared.steal_all();
         let injection = &self.shared.inject;
-        self.shared.preempt.drain_demoted_into(injection);
+        self.shared.preempt.drain_demoted(|task| injection.push(task));
 
         let traces = trace_multi_thread(owned, &mut local, injection)
             .into_iter()

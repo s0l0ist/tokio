@@ -5,13 +5,9 @@ use super::{Context, Core, Handle, Notified};
 
 use crate::loom::sync::Arc;
 use crate::runtime::scheduler::Defer;
-use crate::runtime::task::Schedule;
 use crate::runtime::Config;
 use crate::util::WakerRef;
 
-cfg_taskdump! {
-    use std::collections::VecDeque;
-}
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -20,18 +16,31 @@ use std::time::Duration;
 #[inline(always)]
 pub(super) fn flush_deferred(_defer: &Defer) {}
 
+#[inline(always)]
+pub(super) fn try_schedule_sticky(
+    _handle: &Arc<Handle>,
+    task: Notified,
+) -> Result<(), Notified> {
+    Err(task)
+}
+
 pub(super) struct SharedPreempt;
 
 pub(super) struct ParkGuard;
 
 impl SharedPreempt {
     #[inline(always)]
-    pub(super) fn new(_config: &Config) -> Self {
+    pub(super) fn new(_worker_count: usize, _config: &Config) -> Self {
         Self
     }
 
     #[inline(always)]
-    pub(super) fn start(&self, _handle: &Arc<Handle>) -> io::Result<()> {
+    pub(super) fn start_arc(
+        &self,
+        _handle: &Arc<Handle>,
+        _config: &Config,
+        _worker_capacity: usize,
+    ) -> io::Result<()> {
         Ok(())
     }
 
@@ -44,31 +53,15 @@ impl SharedPreempt {
     }
 
     #[inline(always)]
-    pub(super) fn yield_now(&self, handle: &Arc<Handle>, task: Notified) {
-        handle.schedule(task);
-    }
-
-    #[inline(always)]
-    pub(super) fn try_schedule_sticky(
-        &self,
-        _handle: &Arc<Handle>,
-        task: Notified,
-    ) -> Result<(), Notified> {
-        Err(task)
-    }
-
-    #[inline(always)]
     pub(super) const fn has_demoted(&self) -> bool {
         false
     }
 
     #[inline(always)]
-    pub(super) fn close_and_drain_demoted(&self) {}
+    pub(super) fn close_demoted(&self) {}
 
-    cfg_taskdump! {
-        #[inline(always)]
-        pub(super) fn drain_demoted_into(&self, _dst: &mut VecDeque<Notified>) {}
-    }
+    #[inline(always)]
+    pub(super) fn drain_demoted(&self, _on_item: impl FnMut(Notified)) {}
 }
 
 impl Context {

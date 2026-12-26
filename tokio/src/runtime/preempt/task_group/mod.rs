@@ -3,20 +3,23 @@
 //!
 //! Built atop [`preempt_sched::wfq::FairGroup`] and
 //! [`preempt_sched::wfq::FairTaskGuard`] using a scheduler-agnostic intrusive
-//! [`GroupQueue`] backed by [`Inject<()>`] so `Option<TaskGroupSlot>` stays
-//! 8 bytes on `task::Header` across both `current_thread` and `multi_thread`
-//! schedulers.
+//! [`GroupQueue`] backed by [`Inject<()>`](crate::runtime::scheduler::Inject)
+//! so `Option<TaskGroupSlot>` stays 8 bytes on `task::Header` across both
+//! `current_thread` and `multi_thread` schedulers.
+
+mod queue;
+
+pub(in crate::runtime) use queue::{ErasedNotified, GroupQueue, TaskGroupInner, TaskGroupSlot};
 
 use crate::loom::sync::Arc;
 use crate::runtime::handle::Handle;
-use crate::runtime::scheduler::Inject;
-use crate::runtime::task::{JoinHandle, Notified, Schedule};
+use crate::runtime::task::JoinHandle;
 
 use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-use preempt_sched::wfq::{FairConfig, FairGroup, FairQueue, FairTaskGuard};
+use preempt_sched::wfq::FairConfig;
 
 /// Configuration for creating a [`TaskGroup`] via
 /// [`Handle::create_task_group`].
@@ -47,106 +50,6 @@ impl TaskGroupConfig {
         self.0
     }
 }
-
-/// Scheduler-erased `Notified<S>` backed by `Notified<()>` (an 8-byte
-/// `RawTask` whose `Drop` deallocates via the task's type-erased vtable).
-#[repr(transparent)]
-pub(super) struct ErasedNotified(Notified<()>);
-
-// SAFETY: Only constructed from `Notified<S>` where `S: Schedule` (which is
-// `Send + Sync`), and `Task<()>::drop` uses the task header's vtable.
-unsafe impl Send for ErasedNotified {}
-unsafe impl Sync for ErasedNotified {}
-
-impl ErasedNotified {
-    #[inline]
-    pub(super) fn from_notified<S: Schedule>(task: Notified<S>) -> Self {
-        // SAFETY: `Notified<S>` and `Notified<()>` are both `#[repr(transparent)]`
-        // wrappers around `RawTask` (`NonNull<Header>`).
-        Self(unsafe { Notified::from_raw(task.into_raw()) })
-    }
-
-    /// Reconstitutes a typed `Notified<S>`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must guarantee this task was originally created for scheduler
-    /// `S` (upheld because every [`GroupQueue`] belongs to a single runtime).
-    #[inline]
-    pub(super) unsafe fn into_notified<S: Schedule>(self) -> Notified<S> {
-        unsafe { Notified::from_raw(self.0.into_raw()) }
-    }
-}
-
-/// Scheduler-agnostic intrusive [`FairQueue`] for both ungrouped default
-/// demoted queues and per-[`TaskGroup`] queues.
-pub(super) struct GroupQueue {
-    runtime_id: Option<crate::runtime::Id>,
-    queue: Inject<()>,
-}
-
-impl GroupQueue {
-    pub(super) fn new(runtime_id: Option<crate::runtime::Id>) -> Self {
-        Self {
-            runtime_id,
-            queue: Inject::new(),
-        }
-    }
-
-    #[inline]
-    fn runtime_id(&self) -> crate::runtime::Id {
-        self.runtime_id
-            .expect("TaskGroup queue always carries a runtime_id")
-    }
-}
-
-impl Drop for GroupQueue {
-    fn drop(&mut self) {
-        while self.queue.pop().is_some() {}
-    }
-}
-
-impl FairQueue for GroupQueue {
-    type Item = ErasedNotified;
-
-    #[inline]
-    fn push(&self, item: Self::Item) {
-        self.queue.push(item.0);
-    }
-
-    #[inline]
-    fn pop(&self) -> Option<Self::Item> {
-        self.queue.pop().map(ErasedNotified)
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.queue.len()
-    }
-
-    fn close(&self) {
-        self.queue.close();
-    }
-}
-
-/// Runtime-internal shared state for a [`TaskGroup`].
-///
-/// Intentionally holds no strong `Arc<Handle>` so storing `FairTaskGuard` on
-/// `task::Header` cannot form a reference cycle with `OwnedTasks`.
-pub(super) type TaskGroupInner = FairGroup<GroupQueue>;
-
-/// Owned 8-byte slot stored in `task::Header` that keeps `active_tasks`
-/// balanced on task deallocation (including abort, panic, and shutdown).
-pub(super) type TaskGroupSlot = FairTaskGuard<GroupQueue>;
-
-const _: () = {
-    assert!(std::mem::size_of::<Option<TaskGroupSlot>>() == std::mem::size_of::<*const ()>());
-};
 
 /// A weighted fair scheduling group bound to a Tokio runtime.
 ///
@@ -307,7 +210,7 @@ impl Handle {
                 target_arch = "s390x"
             )
         ))]
-        let future = super::task::trace::Trace::root(future);
+        let future = crate::runtime::task::trace::Trace::root(future);
         #[cfg(all(tokio_unstable, feature = "tracing"))]
         let future = crate::util::trace::task(future, "task", _meta, id.as_u64());
         self.inner

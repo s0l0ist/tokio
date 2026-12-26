@@ -30,9 +30,11 @@ cfg_rt! {
     cfg_preempt! {
         mod preempt;
         pub(crate) use self::preempt::{
-            budget_and_preempt, clear_preempt_hint, defer_outer_tls, on_preempt_progress,
-            set_preempt_hint, with_active_preempt,
+            budget_and_preempt, clear_preempt_hint, defer_outer_tls, mark_poll_demoted,
+            on_preempt_progress, set_preempt_hint, with_active_preempt, DemotionScope,
         };
+        #[cfg_attr(not(feature = "preempt-fair"), allow(unused_imports))]
+        pub(crate) use self::preempt::replace_poll_hard_suspended;
     }
 
     cfg_preempt_hard! {
@@ -53,36 +55,24 @@ cfg_rt_multi_thread! {
     pub(crate) use runtime_mt::{current_enter_context, exit_runtime};
 }
 
-struct Context {
-    /// Uniquely identifies the current thread
-    #[cfg(feature = "rt")]
-    thread_id: Cell<Option<ThreadId>>,
-
-    /// Handle to the runtime scheduler running on the current thread.
-    #[cfg(feature = "rt")]
-    current: current::HandleCell,
-
-    /// Handle to the scheduler's internal "context"
-    #[cfg(feature = "rt")]
-    scheduler: Scoped<scheduler::Context>,
+/// Poll-scoped TLS state belonging to the task currently being polled on this
+/// thread. Saved and reset when a task is hard-preempted and restored when it
+/// resumes (see [`preempt`]).
+struct PollContext {
+    /// Tracks the amount of "work" a task may still do before yielding back to
+    /// the scheduler
+    budget: Cell<coop::Budget>,
 
     #[cfg(feature = "rt")]
     current_task_id: Cell<Option<Id>>,
 
-    /// Tracks if the current thread is currently driving a runtime.
-    /// Note, that if this is set to "entered", the current scheduler
-    /// handle may not reference the runtime currently executing. This
-    /// is because other runtime handles may be set to current from
-    /// within a runtime.
-    #[cfg(feature = "rt")]
-    runtime: Cell<EnterRuntime>,
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    current_task_group: Cell<Option<*const crate::runtime::preempt::task_group::TaskGroupInner>>,
 
-    #[cfg(any(feature = "rt", feature = "macros"))]
-    rng: Cell<Option<FastRand>>,
-
-    /// Tracks the amount of "work" a task may still do before yielding back to
-    /// the scheduler
-    budget: Cell<coop::Budget>,
+    /// Set to `true` when the currently polling task was hard-suspended and
+    /// later resumed via `restore_task_tls` during this poll slice.
+    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+    hard_suspended: Cell<bool>,
 
     #[cfg(all(
         tokio_unstable,
@@ -97,12 +87,75 @@ struct Context {
         )
     ))]
     trace: trace::Context,
+}
+
+impl PollContext {
+    const fn new() -> Self {
+        Self {
+            budget: Cell::new(coop::Budget::unconstrained()),
+
+            #[cfg(feature = "rt")]
+            current_task_id: Cell::new(None),
+
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            current_task_group: Cell::new(None),
+
+            #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+            hard_suspended: Cell::new(false),
+
+            #[cfg(all(
+                tokio_unstable,
+                feature = "taskdump",
+                feature = "rt",
+                target_os = "linux",
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "x86",
+                    target_arch = "x86_64",
+                    target_arch = "s390x"
+                )
+            ))]
+            trace: trace::Context::new(),
+        }
+    }
+}
+
+/// Thread-local runtime context.
+///
+/// Fields directly on `Context` (`thread_id`, `current`, `scheduler`,
+/// `runtime`, `rng`, `preempt`) are worker-scoped and remain bound to the OS
+/// thread across hard-preempted tasks. Poll-scoped per-task fields live in
+/// [`PollContext`] under `poll` so hard-preemption save/restore operates on
+/// `PollContext` exhaustively.
+struct Context {
+    /// Uniquely identifies the current thread
+    #[cfg(feature = "rt")]
+    thread_id: Cell<Option<ThreadId>>,
+
+    /// Handle to the runtime scheduler running on the current thread.
+    #[cfg(feature = "rt")]
+    current: current::HandleCell,
+
+    /// Handle to the scheduler's internal "context"
+    #[cfg(feature = "rt")]
+    scheduler: Scoped<scheduler::Context>,
+
+    /// Tracks if the current thread is currently driving a runtime.
+    /// Note, that if this is set to "entered", the current scheduler
+    /// handle may not reference the runtime currently executing. This
+    /// is because other runtime handles may be set to current from
+    /// within a runtime.
+    #[cfg(feature = "rt")]
+    runtime: Cell<EnterRuntime>,
+
+    #[cfg(any(feature = "rt", feature = "macros"))]
+    rng: Cell<Option<FastRand>>,
 
     #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     preempt: preempt::PreemptTls,
 
-    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-    current_task_group: Cell<Option<*const crate::runtime::task_group::TaskGroupInner>>,
+    /// Poll-scoped TLS state for the currently executing task.
+    poll: PollContext,
 }
 
 tokio_thread_local! {
@@ -120,9 +173,6 @@ tokio_thread_local! {
             #[cfg(feature = "rt")]
             scheduler: Scoped::new(),
 
-            #[cfg(feature = "rt")]
-            current_task_id: Cell::new(None),
-
             // Tracks if the current thread is currently driving a runtime.
             // Note, that if this is set to "entered", the current scheduler
             // handle may not reference the runtime currently executing. This
@@ -134,27 +184,10 @@ tokio_thread_local! {
             #[cfg(any(feature = "rt", feature = "macros"))]
             rng: Cell::new(None),
 
-            budget: Cell::new(coop::Budget::unconstrained()),
-
-            #[cfg(all(
-                tokio_unstable,
-                feature = "taskdump",
-                feature = "rt",
-                target_os = "linux",
-                any(
-                    target_arch = "aarch64",
-                    target_arch = "x86",
-                    target_arch = "x86_64",
-                    target_arch = "s390x"
-                )
-            ))]
-            trace: trace::Context::new(),
-
             #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
             preempt: preempt::PreemptTls::new(),
 
-            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-            current_task_group: Cell::new(None),
+            poll: PollContext::new(),
         }
     }
 }
@@ -170,7 +203,7 @@ pub(crate) fn thread_rng_n(n: u32) -> u32 {
 }
 
 pub(crate) fn budget<R>(f: impl FnOnce(&Cell<coop::Budget>) -> R) -> Result<R, AccessError> {
-    CONTEXT.try_with(|ctx| f(&ctx.budget))
+    CONTEXT.try_with(|ctx| f(&ctx.poll.budget))
 }
 
 cfg_rt! {
@@ -190,11 +223,15 @@ cfg_rt! {
     }
 
     pub(crate) fn set_current_task_id(id: Option<Id>) -> Option<Id> {
-        CONTEXT.try_with(|ctx| ctx.current_task_id.replace(id)).unwrap_or_default()
+        CONTEXT
+            .try_with(|ctx| ctx.poll.current_task_id.replace(id))
+            .unwrap_or_default()
     }
 
     pub(crate) fn current_task_id() -> Option<Id> {
-        CONTEXT.try_with(|ctx| ctx.current_task_id.get()).unwrap_or_default()
+        CONTEXT
+            .try_with(|ctx| ctx.poll.current_task_id.get())
+            .unwrap_or_default()
     }
 
     pub(crate) fn worker_index() -> Option<usize> {
@@ -252,7 +289,7 @@ cfg_rt! {
         /// SAFETY: Callers of this function must ensure that trace frames always
         /// form a valid linked list.
         pub(crate) unsafe fn with_trace<R>(f: impl FnOnce(&trace::Context) -> R) -> Option<R> {
-            CONTEXT.try_with(|c| f(&c.trace)).ok()
+            CONTEXT.try_with(|c| f(&c.poll.trace)).ok()
         }
     }
 }
