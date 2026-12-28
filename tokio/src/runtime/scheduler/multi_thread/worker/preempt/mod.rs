@@ -12,7 +12,7 @@ use crate::loom::sync::Arc;
 
 pub(super) type SharedPreempt = crate::runtime::preempt::PreemptRuntime<Arc<Handle>>;
 
-pub(super) use self::context::{block_in_place_scope, sync_local_work, ContextPreempt};
+pub(super) use self::context::{sync_local_work, ContextPreempt};
 cfg_preempt_hard! {
-    pub(super) use self::startup::launch_hard;
+    pub(super) use self::startup::{launch_hard, StartupToken};
 }

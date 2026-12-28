@@ -21,43 +21,6 @@ use std::time::Duration;
 
 use preempt_sched::wfq::FairConfig;
 
-tokio_thread_local! {
-    static PENDING_SPAWN_GROUP: std::cell::Cell<Option<*const TaskGroupInner>> =
-        const { std::cell::Cell::new(None) };
-}
-
-struct PendingSpawnGroupGuard(Option<*const TaskGroupInner>);
-
-impl PendingSpawnGroupGuard {
-    fn enter(ptr: *const TaskGroupInner) -> Self {
-        let prev = PENDING_SPAWN_GROUP.with(|cell| cell.replace(Some(ptr)));
-        Self(prev)
-    }
-}
-
-impl Drop for PendingSpawnGroupGuard {
-    fn drop(&mut self) {
-        let _ = PENDING_SPAWN_GROUP.try_with(|cell| cell.set(self.0));
-    }
-}
-
-/// Claims the pending [`TaskGroupInner`] installed by [`Handle::spawn_in_group`]
-/// during [`OwnedTasks::bind_inner`](crate::runtime::task::OwnedTasks).
-#[inline]
-pub(in crate::runtime) fn take_pending_spawn_group() -> Option<Arc<TaskGroupInner>> {
-    let ptr = PENDING_SPAWN_GROUP
-        .try_with(|cell| cell.take())
-        .ok()
-        .flatten()?;
-    // SAFETY: `ptr` comes from `Arc::as_ptr(group.inner())` of a `&TaskGroup`
-    // kept alive on the stack for the entire `PendingSpawnGroupGuard` scope
-    // around `Handle::spawn_named` (with hard preemption deferred).
-    unsafe {
-        Arc::increment_strong_count(ptr);
-        Some(Arc::from_raw(ptr))
-    }
-}
-
 /// Configuration for creating a [`TaskGroup`] via
 /// [`Handle::create_task_group`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -188,7 +151,6 @@ impl Handle {
     /// Creates a new weighted fair scheduling [`TaskGroup`] bound to this
     /// runtime.
     pub fn create_task_group(&self, config: TaskGroupConfig) -> TaskGroup {
-        crate::runtime::task::fair::note_task_group_created();
         let queue = GroupQueue::new(Some(self.id()));
         let inner = self
             .inner
@@ -214,13 +176,11 @@ impl Handle {
         );
         let fut_size = size_of::<F>();
         let meta = crate::util::trace::SpawnMeta::new_unnamed(fut_size);
-        crate::loom::preempt::defer::scope(|| {
-            let _guard = PendingSpawnGroupGuard::enter(Arc::as_ptr(group.inner()));
-            if crate::runtime::AutoBox::<F>::SHOULD_BOX {
-                self.spawn_named(Box::pin(future), meta)
-            } else {
-                self.spawn_named(future, meta)
-            }
-        })
+        let group = Arc::clone(group.inner());
+        if crate::runtime::AutoBox::<F>::SHOULD_BOX {
+            self.spawn_named_in_group(Box::pin(future), meta, group)
+        } else {
+            self.spawn_named_in_group(future, meta, group)
+        }
     }
 }

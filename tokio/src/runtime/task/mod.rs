@@ -338,18 +338,11 @@ pub(crate) trait Schedule: Sync + Sized + 'static {
         // By default, do nothing. This maintains the 1.0 behavior.
     }
 
-    /// Returns `true` if runtime preemption is configured on this scheduler.
+    /// Returns the MLFQ fast-poll decay threshold when runtime preemption is
+    /// enabled on this scheduler, or `None` when preemption is disabled.
     #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-    fn preemption_enabled(&self) -> bool {
-        false
-    }
-
-    /// Poll duration threshold below which a previously CPU-bound task decays
-    /// its sticky MLFQ score back toward ready/interactive scheduling
-    /// (self-calibrated from the runtime's recent preempted slice duration).
-    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-    fn fast_poll_threshold(&self) -> Duration {
-        Duration::ZERO
+    fn mlfq_fast_poll_threshold(&self) -> Option<Duration> {
+        None
     }
 }
 

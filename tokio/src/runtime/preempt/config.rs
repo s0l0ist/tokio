@@ -1,17 +1,15 @@
 //! User-facing [`PreemptionConfig`] builder for configuring Tokio runtime
 //! preemption atop [`preempt::Host`] and [`preempt_sched::pacer::DemotionBudget`].
 
-use super::host::TokioHost;
-#[cfg(feature = "preempt-hard")]
-use super::TOKIO_TLS;
+use super::{TokioMode, TOKIO_TLS};
 
 use preempt::monitor::{ClockMode, PreemptAction, Schedule, WorkerSnapshot, DEFAULT_TICK_INTERVAL};
 use preempt::slot::SlotRegistry;
-#[cfg(feature = "preempt-hard")]
-use preempt::worker::{HardMode, PcFilter, StackConfig};
+use preempt::worker::AnyMode;
 #[cfg(all(feature = "preempt-hard", unix))]
 use preempt::worker::PreemptSignal;
-use preempt::worker::SoftMode;
+#[cfg(feature = "preempt-hard")]
+use preempt::worker::{PcFilter, StackConfig};
 use preempt::{Host, HostError};
 use preempt_sched::pacer::{DemotionBudget, DEFAULT_SUSPENDED_CAP};
 
@@ -369,33 +367,9 @@ impl PreemptionConfig {
         &self,
         worker_capacity: usize,
         work_pending: impl FnMut() -> bool + Send + 'static,
-    ) -> io::Result<TokioHost> {
-        match &self.mode {
-            ModeSpec::Soft => {
-                let mut builder = match &self.monitor {
-                    MonitorSpec::Schedule(Schedule::Soft { slice, retry }) => {
-                        Host::soft(*slice).retry_interval(*retry)
-                    }
-                    #[cfg(feature = "preempt-hard")]
-                    MonitorSpec::Schedule(_) => unreachable!("soft mode cannot hold hard schedule"),
-                    MonitorSpec::Unmonitored => Host::unmonitored(SoftMode, self.slice),
-                    MonitorSpec::Custom(factory) => {
-                        Host::unmonitored(SoftMode, self.slice).custom_monitor(factory())
-                    }
-                };
-                builder = builder
-                    .tick_interval(self.tick_interval)
-                    .clock_mode(self.clock_mode)
-                    .worker_capacity(worker_capacity)
-                    .work_pending(work_pending);
-                if let Some(ref registry) = self.registry {
-                    builder = builder.registry(registry.clone());
-                }
-                builder
-                    .start()
-                    .map(TokioHost::Soft)
-                    .map_err(host_error_to_io)
-            }
+    ) -> io::Result<Host<TokioMode>> {
+        let mode = match &self.mode {
+            ModeSpec::Soft => AnyMode::soft(TOKIO_TLS),
             #[cfg(feature = "preempt-hard")]
             ModeSpec::Hard {
                 stack_config,
@@ -403,48 +377,34 @@ impl PreemptionConfig {
                 #[cfg(unix)]
                 signal,
             } => {
-                let mut builder = match &self.monitor {
-                    MonitorSpec::Schedule(Schedule::Hard { slice, retry }) => {
-                        Host::hard(*slice, TOKIO_TLS).retry_interval(*retry)
-                    }
-                    MonitorSpec::Schedule(Schedule::Staged {
-                        soft_slice,
-                        hard_slice,
-                        retry,
-                    }) => Host::staged(*soft_slice, *hard_slice, TOKIO_TLS).retry_interval(*retry),
-                    MonitorSpec::Schedule(Schedule::Soft { .. }) => {
-                        unreachable!("hard mode cannot hold soft-only schedule")
-                    }
-                    MonitorSpec::Unmonitored => {
-                        Host::unmonitored(HardMode::new(TOKIO_TLS), self.slice)
-                    }
-                    MonitorSpec::Custom(factory) => {
-                        Host::unmonitored(HardMode::new(TOKIO_TLS), self.slice)
-                            .custom_monitor(factory())
-                    }
-                };
-                builder = builder
-                    .tick_interval(self.tick_interval)
-                    .clock_mode(self.clock_mode)
-                    .worker_capacity(worker_capacity)
-                    .work_pending(work_pending)
-                    .stack_config(*stack_config);
+                let mut m = AnyMode::hard_with_tls(TOKIO_TLS).with_stack_config(*stack_config);
                 if let Some(ref filter) = pc_filter {
-                    builder = builder.pc_filter(filter.clone());
+                    m = m.with_pc_filter(filter.clone());
                 }
                 #[cfg(unix)]
                 if let Some(sig) = *signal {
-                    builder = builder.signal(sig);
+                    m = m.with_signal(sig);
                 }
-                if let Some(ref registry) = self.registry {
-                    builder = builder.registry(registry.clone());
-                }
-                builder
-                    .start()
-                    .map(TokioHost::Hard)
-                    .map_err(host_error_to_io)
+                m
             }
+        };
+
+        let mut builder = match &self.monitor {
+            MonitorSpec::Schedule(schedule) => Host::dynamic(mode, *schedule),
+            MonitorSpec::Unmonitored => Host::unmonitored(mode, self.slice),
+            MonitorSpec::Custom(factory) => {
+                Host::unmonitored(mode, self.slice).custom_monitor(factory())
+            }
+        };
+        builder = builder
+            .tick_interval(self.tick_interval)
+            .clock_mode(self.clock_mode)
+            .worker_capacity(worker_capacity)
+            .work_pending(work_pending);
+        if let Some(ref registry) = self.registry {
+            builder = builder.registry(registry.clone());
         }
+        builder.start().map_err(host_error_to_io)
     }
 }
 
@@ -457,7 +417,10 @@ impl fmt::Debug for PreemptionConfig {
             .field("clock_mode", &self.clock_mode)
             .field("demotion_budget", &self.demotion_budget)
             .field("suspended_cap", &self.suspended_cap)
-            .field("monitored", &!matches!(self.monitor, MonitorSpec::Unmonitored))
+            .field(
+                "monitored",
+                &!matches!(self.monitor, MonitorSpec::Unmonitored),
+            )
             .finish_non_exhaustive()
     }
 }

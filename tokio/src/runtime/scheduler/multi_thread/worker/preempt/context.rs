@@ -1,10 +1,10 @@
-use super::super::{with_current, Context, Core, Shared};
-use super::SharedPreempt;
+use super::super::{Context, Core, Shared};
 
-use crate::loom::preempt::defer::{self, DeferGuard};
-use crate::runtime::preempt::OwnedActivityParkGuard;
+use crate::runtime::preempt::{LostWorkerGuard, WorkerHandoff};
 
-use std::cell::{Cell, RefCell};
+#[cfg(any(feature = "preempt-fair", feature = "preempt-hard"))]
+use std::cell::Cell;
+use std::cell::RefCell;
 
 /// Publishes whether this worker has pending local ready work on the active
 /// preemption slot.
@@ -14,41 +14,39 @@ pub(in super::super) fn sync_local_work(has_local: bool) {
 }
 
 /// Lifecycle of this worker thread's `Core` across `block_in_place` handoffs.
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum HandoffState {
+enum HandoffSlot {
     /// This worker owns its `Core` and shared per-worker preemption slots.
     Attached,
     /// `block_in_place` temporarily published `Core` for a replacement worker;
-    /// if reclaimed, shared slots must be re-synced before resuming normal work.
-    HandedOff,
-    /// A replacement worker permanently claimed `Core`; keep this exiting
-    /// thread hard-deferred until `run_preempt` finishes unwinding.
-    Lost,
+    /// `WorkerHandoff` keeps preemption deferred, `Sysmon` parked, and the
+    /// worker's slot exempted until reclaimed or abandoned.
+    HandedOff(WorkerHandoff),
+    /// `block_in_place` reclaimed `Core`; `PreemptRunner::finish_poll` must
+    /// call `TurnDriver::reclaim_handoff` before resuming normal turns.
+    Reclaimed,
+    /// A replacement worker permanently claimed `Core`; `LostWorkerGuard`
+    /// keeps this exiting thread deferred, slot-exempted, and parked in
+    /// `Sysmon` until `run_preempt` finishes unwinding.
+    Lost(#[allow(dead_code)] LostWorkerGuard),
 }
 
 /// Thread-local preemption state stored inside `multi_thread::worker::Context`.
 pub(in super::super) struct ContextPreempt {
-    /// Whether this worker thread has already parked its preemption `Activity`
-    /// inside an enclosing `block_in_place` call.
-    parked: Cell<bool>,
-    handoff: Cell<HandoffState>,
+    handoff: RefCell<HandoffSlot>,
     #[cfg(feature = "preempt-fair")]
     fair_worker_index: Cell<Option<usize>>,
     #[cfg(feature = "preempt-hard")]
     suspended_depth: Cell<usize>,
-    lost_defer: RefCell<Option<DeferGuard>>,
 }
 
 impl ContextPreempt {
     pub(in super::super) fn new() -> Self {
         Self {
-            parked: Cell::new(false),
-            handoff: Cell::new(HandoffState::Attached),
+            handoff: RefCell::new(HandoffSlot::Attached),
             #[cfg(feature = "preempt-fair")]
             fair_worker_index: Cell::new(None),
             #[cfg(feature = "preempt-hard")]
             suspended_depth: Cell::new(0),
-            lost_defer: RefCell::new(None),
         }
     }
 
@@ -64,18 +62,21 @@ impl ContextPreempt {
         self.suspended_depth.set(depth);
     }
 
-    /// Detaches this worker thread's shared per-worker preemption state
-    /// (`FairWorker` running/suspended floor and `suspended_queue_depth`)
-    /// immediately before `block_in_place` publishes `Core` for a replacement
-    /// thread sharing `worker_index`.
+    /// Begins a [`WorkerHandoff`] (deferring hard preemption, parking `Sysmon`,
+    /// exempting the slot, clearing `local_work`/`has_suspended`, and detaching
+    /// any `FairWorker` floor) immediately before `block_in_place` publishes
+    /// `Core` for a replacement thread sharing `worker_index`.
     pub(in super::super) fn before_core_handoff(&self, shared: &Shared, worker_index: usize) {
-        if shared.preempt.is_enabled() {
-            self.handoff.set(HandoffState::HandedOff);
-            sync_local_work(false);
+        let handoff = shared.preempt.begin_handoff(
             #[cfg(feature = "preempt-fair")]
-            if let Some(fair_idx) = self.fair_worker_index.get() {
-                shared.preempt.detach_worker(fair_idx);
-            }
+            self.fair_worker_index.get(),
+        );
+        if let Some(handoff) = handoff {
+            let prev = std::mem::replace(
+                &mut *self.handoff.borrow_mut(),
+                HandoffSlot::HandedOff(handoff),
+            );
+            drop(prev);
             #[cfg(feature = "preempt-hard")]
             shared.worker_metrics[worker_index].set_suspended_queue_depth(0);
             #[cfg(not(feature = "preempt-hard"))]
@@ -83,114 +84,76 @@ impl ContextPreempt {
         }
     }
 
-    /// Immediately restores local-work publication and `suspended_queue_depth`
-    /// when `block_in_place` reclaims `Core`, while `block_in_place_scope`
-    /// still holds preemption deferred.
+    /// Restores local-work publication and `suspended_queue_depth` and releases
+    /// [`WorkerHandoff`] when `block_in_place` reclaims `Core` (while
+    /// `block_in_place`'s outer `defer::scope` still protects `Reset::drop`).
     pub(in super::super) fn on_core_reclaimed(
         &self,
         core: &Core,
         shared: &Shared,
         worker_index: usize,
     ) {
-        if shared.preempt.is_enabled() && self.handoff.get() == HandoffState::HandedOff {
+        let handoff = {
+            let mut slot = self.handoff.borrow_mut();
+            match std::mem::replace(&mut *slot, HandoffSlot::Attached) {
+                HandoffSlot::HandedOff(handoff) => {
+                    *slot = HandoffSlot::Reclaimed;
+                    Some(handoff)
+                }
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        };
+        if let Some(handoff) = handoff {
             sync_local_work(core.has_tasks());
             #[cfg(feature = "preempt-hard")]
             shared.worker_metrics[worker_index]
                 .set_suspended_queue_depth(self.suspended_depth.get());
             #[cfg(not(feature = "preempt-hard"))]
-            let _ = worker_index;
+            let _ = (shared, worker_index);
+            handoff.reclaim();
         }
     }
 
     #[cfg(feature = "preempt-hard")]
     #[inline]
     pub(super) fn is_attached(&self) -> bool {
-        self.handoff.get() == HandoffState::Attached
+        matches!(
+            *self.handoff.borrow(),
+            HandoffSlot::Attached | HandoffSlot::Reclaimed
+        )
     }
 
     #[inline]
     pub(super) fn take_reclaimed_handoff(&self) -> bool {
-        if self.handoff.get() == HandoffState::HandedOff {
-            self.handoff.set(HandoffState::Attached);
+        let mut slot = self.handoff.borrow_mut();
+        if matches!(*slot, HandoffSlot::Reclaimed) {
+            *slot = HandoffSlot::Attached;
             true
         } else {
             false
         }
     }
 
-    pub(in super::super) fn on_core_lost(&self, shared: &SharedPreempt) {
-        if shared.is_enabled() {
-            self.handoff.set(HandoffState::Lost);
-            *self.lost_defer.borrow_mut() = Some(defer::guard());
+    pub(in super::super) fn on_core_lost(&self) {
+        let mut slot = self.handoff.borrow_mut();
+        if let HandoffSlot::HandedOff(handoff) =
+            std::mem::replace(&mut *slot, HandoffSlot::Attached)
+        {
+            *slot = HandoffSlot::Lost(handoff.abandon());
         }
     }
 
     pub(super) fn reset_handoff(&self) {
-        self.handoff.set(HandoffState::Attached);
+        let prev = std::mem::replace(&mut *self.handoff.borrow_mut(), HandoffSlot::Attached);
+        drop(prev);
         #[cfg(feature = "preempt-fair")]
         self.fair_worker_index.set(None);
         #[cfg(feature = "preempt-hard")]
         self.suspended_depth.set(0);
-        *self.lost_defer.borrow_mut() = None;
     }
-
-    fn try_mark_parked(&self, shared: &SharedPreempt) -> bool {
-        shared.is_enabled() && !self.parked.replace(true)
-    }
-
-    fn clear_parked(&self) {
-        self.parked.set(false);
-    }
-}
-
-struct BlockInPlacePark {
-    // Drop the owned `Activity` park guard before clearing `ContextPreempt::parked`.
-    _activity: Option<OwnedActivityParkGuard>,
-}
-
-impl Drop for BlockInPlacePark {
-    fn drop(&mut self) {
-        with_current(|maybe_cx| {
-            if let Some(cx) = maybe_cx {
-                cx.preempt.clear_parked();
-            }
-        });
-    }
-}
-
-/// Handle passed into [`block_in_place_scope`] allowing the caller to mark
-/// `Sysmon` worker activity parked once runtime entry is confirmed.
-pub(in super::super) struct BlockInPlaceParkState {
-    park: Option<BlockInPlacePark>,
-}
-
-impl BlockInPlaceParkState {
-    /// Parks the calling worker thread's preemption `Activity` (if preemption
-    /// is enabled and not already parked by an enclosing `block_in_place`).
-    pub(in super::super) fn park(&mut self) {
-        let activity = with_current(|maybe_cx| match maybe_cx {
-            Some(cx) if cx.preempt.try_mark_parked(&cx.worker.handle.shared.preempt) => {
-                Some(cx.worker.handle.shared.preempt.owned_park_guard())
-            }
-            _ => None,
-        });
-        if let Some(guard) = activity {
-            self.park = Some(BlockInPlacePark { _activity: guard });
-        }
-    }
-}
-
-/// Runs `f` with hard preemption deferred and the active worker slot exempted,
-/// enforcing canonical exit order (`unpark activity` -> `release exempt` ->
-/// `release defer`).
-#[inline]
-pub(in super::super) fn block_in_place_scope<R>(
-    f: impl FnOnce(&mut BlockInPlaceParkState) -> R,
-) -> R {
-    crate::loom::preempt::exempt_and_defer(|| {
-        let mut state = BlockInPlaceParkState { park: None };
-        f(&mut state)
-    })
 }
 
 impl Context {

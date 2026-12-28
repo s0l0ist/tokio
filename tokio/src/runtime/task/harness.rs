@@ -211,22 +211,17 @@ where
                 let header_ptr = self.header_ptr();
                 let waker_ref = waker_ref::<S>(&header_ptr);
                 let cx = Context::from_waker(&waker_ref);
-                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-                let fair = super::fair::PollGuard::enter(
+                let res = poll_future(
+                    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
                     self.header(),
-                    self.core().scheduler.preemption_enabled(),
+                    self.core(),
+                    cx,
                 );
-                let res = poll_future(self.core(), cx);
-                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-                let mlfq_start = fair.exit_poll();
 
                 if res == Poll::Ready(()) {
                     // The future completed. Move on to complete the task.
                     return PollFuture::Complete;
                 }
-
-                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-                super::fair::on_pending(self.header(), &self.core().scheduler, mlfq_start);
 
                 let transition_res = self.state().transition_to_idle();
                 if let TransitionToIdle::Cancelled = transition_res {
@@ -557,7 +552,11 @@ fn panic_result_to_join_error(
 
 /// Polls the future. If the future completes, the output is written to the
 /// stage field.
-fn poll_future<T: Future, S: Schedule>(core: &Core<T, S>, cx: Context<'_>) -> Poll<()> {
+fn poll_future<T: Future, S: Schedule>(
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))] header: &Header,
+    core: &Core<T, S>,
+    cx: Context<'_>,
+) -> Poll<()> {
     // Poll the future.
     let output = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         struct Guard<'a, T: Future, S: Schedule> {
@@ -577,7 +576,11 @@ fn poll_future<T: Future, S: Schedule>(core: &Core<T, S>, cx: Context<'_>) -> Po
             core,
             disarmed: false,
         };
-        let res = guard.core.poll(cx);
+        let res = guard.core.poll(
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            header,
+            cx,
+        );
         guard.disarmed = true;
         res
     }));

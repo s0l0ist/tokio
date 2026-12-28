@@ -391,10 +391,10 @@ where
     F: FnOnce() -> R,
 {
     #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-    let res = preempt::block_in_place_scope(|park| block_in_place_inner(f, || park.park()));
+    let res = crate::loom::preempt::defer::scope(|| block_in_place_inner(f));
 
     #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
-    let res = block_in_place_inner(f, || {});
+    let res = block_in_place_inner(f);
 
     match res {
         Ok(val) => val,
@@ -403,7 +403,7 @@ where
 }
 
 #[inline(always)]
-fn block_in_place_inner<F, R>(f: F, on_enter: impl FnOnce()) -> Result<R, &'static str>
+fn block_in_place_inner<F, R>(f: F) -> Result<R, &'static str>
 where
     F: FnOnce() -> R,
 {
@@ -431,7 +431,7 @@ where
                             );
                         } else {
                             #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-                            cx.preempt.on_core_lost(&cx.worker.handle.shared.preempt);
+                            cx.preempt.on_core_lost();
                         }
 
                         let mut cx_core = cx.core.borrow_mut();
@@ -452,8 +452,6 @@ where
     let (had_entered, take_core) = maybe_move_runtime()?;
 
     if had_entered {
-        on_enter();
-
         // Unset the current task's budget. Blocking sections are not
         // constrained by task budgets.
         let _reset = Reset {
@@ -597,6 +595,18 @@ impl Launch {
 }
 
 fn run(worker: Arc<Worker>) {
+    run_with_startup(
+        worker,
+        #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+        None,
+    );
+}
+
+fn run_with_startup(
+    worker: Arc<Worker>,
+    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+    startup: Option<preempt::StartupToken>,
+) {
     #[allow(dead_code)]
     struct AbortOnPanic;
 
@@ -640,7 +650,11 @@ fn run(worker: Arc<Worker>) {
 
             #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
             if cx.worker.handle.shared.preempt.is_enabled() {
-                cx.run_preempt(core);
+                cx.run_preempt(
+                    core,
+                    #[cfg(feature = "preempt-hard")]
+                    startup,
+                );
             } else {
                 cx.run(core);
             }
@@ -1215,12 +1229,7 @@ impl Core {
     }
 
     fn next_local_task(&mut self) -> Option<Notified> {
-        let task = self.lifo_slot.take().or_else(|| self.run_queue.pop());
-        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-        if task.is_some() {
-            preempt::sync_local_work(self.has_tasks());
-        }
-        task
+        self.lifo_slot.take().or_else(|| self.run_queue.pop())
     }
 
     /// Function responsible for stealing tasks from another worker
@@ -1500,7 +1509,9 @@ impl Handle {
 
             core.lifo_slot = Some(task);
             #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-            preempt::sync_local_work(true);
+            if self.shared.preempt.is_enabled() {
+                preempt::sync_local_work(true);
+            }
 
             ret
         };

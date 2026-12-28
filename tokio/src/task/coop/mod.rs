@@ -344,26 +344,49 @@ cfg_coop! {
         }
 
         #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
-        context::budget(|cell| {
-            let mut budget = cell.get();
+        poll_proceed_budget(cx)
+    }
 
+    #[inline]
+    pub(super) fn poll_proceed_budget(cx: &mut Context<'_>) -> Poll<RestoreOnPending> {
+        enum Proceed {
+            Ready { prev: Budget, hit_zero: bool },
+            Exhausted,
+        }
+
+        // Keep the `CONTEXT.try_with` closure pure (no waker or metrics calls)
+        // so `preempt-std` lowers it as a section-protected TLS leaf.
+        let outcome = context::budget(|cell| {
+            let prev = cell.get();
+            let mut budget = prev;
             let decrement = budget.decrement();
 
             if decrement.success {
-                let restore = RestoreOnPending::new(cell.get());
                 cell.set(budget);
+                Proceed::Ready {
+                    prev,
+                    hit_zero: decrement.hit_zero,
+                }
+            } else {
+                Proceed::Exhausted
+            }
+        });
 
+        match outcome {
+            Ok(Proceed::Ready { prev, hit_zero }) => {
                 // avoid double counting
-                if decrement.hit_zero {
+                if hit_zero {
                     inc_budget_forced_yield_count();
                 }
 
-                Poll::Ready(restore)
-            } else {
+                Poll::Ready(RestoreOnPending::new(prev))
+            }
+            Ok(Proceed::Exhausted) => {
                 register_waker(cx);
                 Poll::Pending
             }
-        }).unwrap_or(Poll::Ready(RestoreOnPending::new(Budget::unconstrained())))
+            Err(_) => Poll::Ready(RestoreOnPending::new(Budget::unconstrained())),
+        }
     }
 
     /// Returns `Poll::Ready` if the current task has budget to consume, and `Poll::Pending` otherwise.

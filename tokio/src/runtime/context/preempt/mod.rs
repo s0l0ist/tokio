@@ -2,11 +2,8 @@ use super::CONTEXT;
 
 use std::cell::Cell;
 
-mod hard;
-#[cfg_attr(not(feature = "preempt-fair"), allow(unused_imports))]
-pub(crate) use self::hard::replace_poll_hard_suspended;
-
 cfg_preempt_hard! {
+    mod hard;
     pub(crate) use self::hard::{
         has_outer_tls, on_suspend_task_tls, restore_task_tls, save_and_reset_task_tls,
         SavedTokioTaskTls,
@@ -15,8 +12,11 @@ cfg_preempt_hard! {
 
 cfg_preempt_fair! {
     mod fair;
+    pub(crate) use self::fair::{set_poll_unconstrained_pending, FairPollTls};
+    #[cfg(all(test, feature = "preempt-hard"))]
+    pub(crate) use self::fair::replace_fair_poll_tls;
     pub(in crate::runtime) use self::fair::{
-        current_task_group, has_current_task_group, set_current_task_group,
+        current_task_group, enter_task_poll, exit_task_poll,
     };
 }
 
@@ -88,18 +88,4 @@ pub(crate) fn is_poll_demoted() -> bool {
     CONTEXT
         .try_with(|ctx| ctx.preempt.demoted_this_poll.get())
         .unwrap_or(false)
-}
-
-#[cfg(feature = "preempt-fair")]
-#[inline]
-pub(crate) fn replace_poll_unconstrained_pending(val: bool) -> bool {
-    CONTEXT
-        .try_with(|ctx| ctx.unconstrained_pending.replace(val))
-        .unwrap_or(false)
-}
-
-#[cfg(feature = "preempt-fair")]
-#[inline]
-pub(crate) fn set_poll_unconstrained_pending(val: bool) {
-    let _ = CONTEXT.try_with(|ctx| ctx.unconstrained_pending.set(val));
 }

@@ -1,57 +1,47 @@
 //! Feature-unified demoted-queue state bridging Tokio's [`Notified<S>`] into
-//! `preempt-sched`'s [`TurnDriver`] (`Fair` WFQ under `feature = "preempt-fair"`
-//! or `Fifo` otherwise).
+//! `preempt-sched`'s concrete [`TurnDriver`] (`Fair` WFQ with automatic
+//! overflow workers under `feature = "preempt-fair"`, or `Fifo` otherwise).
 
+use super::TokioMode;
 use crate::runtime::metrics::ScheduleLatencyInstant;
 use crate::runtime::task::{LocalNotified, Notified, Schedule};
 
 use preempt::worker::Mode;
-#[cfg(all(feature = "rt-multi-thread", feature = "preempt-fair"))]
-use preempt_sched::driver::TurnDriver;
-use preempt_sched::driver::{DemotedSource, DemotedTurn, Fifo, PollStep, ReadyTurn};
-use preempt_sched::queue::FairQueue;
+#[cfg(feature = "rt-multi-thread")]
+use preempt::worker::WorkerHandoff;
+#[cfg(feature = "rt-multi-thread")]
+use preempt::Host;
+use preempt_sched::driver::{
+    DemotedSource, DemotedTurn, ExternalDemotedTurn, PollStep, ReadyTurn, ResumeTurn, TurnDriver,
+};
 
 use std::time::Duration;
 
-/// Narrow Tokio adapter over [`preempt_sched::driver::DemotedSource`] so
-/// `multi_thread` and `current_thread` worker loops share one generic
-/// `TurnDriver` implementation across `Fifo` and `Fair` builds.
-pub(crate) trait TokioDemotedSource<S: Schedule>: DemotedSource {
-    type TaskGroup;
-
-    #[cfg(all(feature = "rt-multi-thread", feature = "preempt-fair"))]
-    fn fair_worker_index<R, M: Mode>(driver: &TurnDriver<'_, '_, '_, R, M, Self>) -> Option<usize>
+/// Projects each scheduler type `S` to its concrete [`DemotedSource`]
+/// (`Fair<'a, GroupQueue>` under `feature = "preempt-fair"`, or
+/// `Fifo<'a, InjectFairQueue<S>>` otherwise).
+pub(crate) trait TokioDemotedFor: Schedule {
+    type Source<'a>: DemotedSource
     where
-        Self: Sized;
-
-    fn demoted_scheduled_at<R, M: Mode>(
-        turn: &DemotedTurn<'_, '_, '_, '_, R, M, Self>,
-    ) -> ScheduleLatencyInstant
-    where
-        Self: Sized;
-
-    fn group_for_task(task: &LocalNotified<S>) -> Option<Self::TaskGroup>;
-
-    fn poll_ready_or_soft<'env, R, M>(
-        turn: ReadyTurn<'_, 'env, '_, '_, R, M, Self>,
-        group: Option<&Self::TaskGroup>,
-        f: impl FnOnce() -> R + 'env,
-        is_demoted: impl FnOnce(&R, bool) -> bool,
-    ) -> (PollStep<R>, Option<M::Error>)
-    where
-        R: 'env,
-        M: Mode,
-        Self: Sized;
-
-    fn poll_demoted_or_soft<'env, R, M>(
-        turn: DemotedTurn<'_, 'env, '_, '_, R, M, Self>,
-        f: impl FnOnce(Notified<S>) -> R + 'env,
-    ) -> (PollStep<R>, Option<M::Error>)
-    where
-        R: 'env,
-        M: Mode,
-        Self: Sized;
+        Self: 'a;
 }
+
+/// Concrete per-worker [`TurnDriver`] type used by both `current_thread` and
+/// `multi_thread` schedulers.
+pub(crate) type TokioTurnDriver<'env, 'w, 'slot, R, S> =
+    TurnDriver<'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
+
+pub(crate) type TokioReadyTurn<'d, 'env, 'w, 'slot, R, S> =
+    ReadyTurn<'d, 'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
+
+pub(crate) type TokioResumeTurn<'d, 'env, 'w, 'slot, R, S> =
+    ResumeTurn<'d, 'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
+
+pub(crate) type TokioDemotedTurn<'d, 'env, 'w, 'slot, R, S> =
+    DemotedTurn<'d, 'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
+
+pub(crate) type TokioExternalDemotedTurn<'d, 'env, 'w, 'slot, R, S> =
+    ExternalDemotedTurn<'d, 'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
 
 cfg_preempt_fair! {
     use super::task_group::{ErasedNotified, GroupQueue, TaskGroupInner};
@@ -60,40 +50,15 @@ cfg_preempt_fair! {
     use preempt::monitor::ClockMode;
     use preempt_sched::driver::Fair;
     use preempt_sched::mlfq::MlfqConfig;
-    use preempt_sched::wfq::{FairConfig, FairScheduler, FairWorker, WorkerSlotsFull};
+    use preempt_sched::wfq::{FairConfig, FairScheduler, FairWorker};
 
     use std::marker::PhantomData;
 
-    /// FIFO fallback adapter over [`FairScheduler`] used only when extreme
-    /// `block_in_place` concurrency exhausts all pre-allocated WFQ worker slots.
-    pub(crate) struct FairFallbackQueue<'a>(&'a FairScheduler<GroupQueue>);
-
-    impl FairQueue for FairFallbackQueue<'_> {
-        type Item = ErasedNotified;
-
-        #[inline]
-        fn push(&self, item: Self::Item) {
-            self.0.push_default(item);
-        }
-
-        #[inline]
-        fn pop(&self) -> Option<Self::Item> {
-            self.0.pop()
-        }
-
-        #[inline]
-        fn is_empty(&self) -> bool {
-            self.0.is_empty()
-        }
-
-        #[inline]
-        fn len(&self) -> usize {
-            self.0.len()
-        }
-
-        fn close(&self) {
-            self.0.close();
-        }
+    impl<S: Schedule> TokioDemotedFor for S {
+        type Source<'a>
+            = Fair<'a, GroupQueue>
+        where
+            Self: 'a;
     }
 
     pub(crate) struct DemotedState<S: Schedule> {
@@ -124,18 +89,8 @@ cfg_preempt_fair! {
         }
 
         #[inline]
-        pub(crate) fn register_worker(
-            &self,
-            clock_mode: ClockMode,
-        ) -> Result<FairWorker<'_, GroupQueue>, WorkerSlotsFull> {
-            self.scheduler
-                .register_worker()
-                .map(|fw| fw.with_clock_mode(clock_mode))
-        }
-
-        #[inline]
-        pub(crate) fn fallback_queue(&self) -> FairFallbackQueue<'_> {
-            FairFallbackQueue(&self.scheduler)
+        pub(crate) fn register_worker(&self, clock_mode: ClockMode) -> FairWorker<'_, GroupQueue> {
+            self.scheduler.register_worker().with_clock_mode(clock_mode)
         }
 
         #[inline]
@@ -190,120 +145,69 @@ cfg_preempt_fair! {
 
         #[cfg(feature = "rt-multi-thread")]
         #[inline]
-        pub(crate) fn detach_worker(&self, fair_worker_index: usize) {
-            self.scheduler.detach_worker(fair_worker_index);
+        pub(crate) fn begin_handoff(
+            &self,
+            host: &Host<TokioMode>,
+            fair_worker_index: Option<usize>,
+        ) -> WorkerHandoff {
+            self.scheduler.begin_handoff(host, fair_worker_index)
         }
 
         #[inline]
         pub(crate) fn fast_poll_threshold(&self) -> Duration {
             self.fast_poll_threshold
         }
-    }
-
-    impl<S: Schedule> TokioDemotedSource<S> for Fair<'_, GroupQueue> {
-        type TaskGroup = Arc<TaskGroupInner>;
 
         #[cfg(feature = "rt-multi-thread")]
         #[inline]
-        fn fair_worker_index<R, M: Mode>(
-            driver: &TurnDriver<'_, '_, '_, R, M, Self>,
+        pub(crate) fn fair_worker_index<R>(
+            &self,
+            driver: &TokioTurnDriver<'_, '_, '_, R, S>,
         ) -> Option<usize> {
-            Some(driver.fair_worker().worker_index())
+            driver.fair_worker().worker_index()
         }
 
         #[inline]
-        fn demoted_scheduled_at<R, M: Mode>(
-            turn: &DemotedTurn<'_, '_, '_, '_, R, M, Self>,
+        pub(crate) fn demoted_scheduled_at<R>(
+            &self,
+            turn: &TokioDemotedTurn<'_, '_, '_, '_, R, S>,
         ) -> ScheduleLatencyInstant {
-            // SAFETY: Only tasks belonging to scheduler `S` are pushed into
-            // this runtime's `FairScheduler`.
+            // SAFETY: Only tasks belonging to scheduler `S` are pushed into this
+            // runtime's `FairScheduler`.
             unsafe { turn.task().as_notified_ref::<S>() }.get_scheduled_at()
         }
 
         #[inline]
-        fn group_for_task(task: &LocalNotified<S>) -> Option<Self::TaskGroup> {
-            task.group().cloned()
-        }
-
-        #[inline]
-        fn poll_ready_or_soft<'env, R, M>(
-            turn: ReadyTurn<'_, 'env, '_, '_, R, M, Self>,
-            group: Option<&Self::TaskGroup>,
+        pub(crate) fn poll_ready_or_soft<'env, R: 'env>(
+            &self,
+            turn: TokioReadyTurn<'_, 'env, '_, '_, R, S>,
             f: impl FnOnce() -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> (PollStep<R>, Option<M::Error>)
-        where
-            R: 'env,
-            M: Mode,
-        {
-            turn.poll_group_classified_or_soft(group, f, is_demoted)
+        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>) {
+            turn.poll_group_classified_or_soft(None, f, is_demoted)
         }
 
         #[inline]
-        fn poll_demoted_or_soft<'env, R, M>(
-            turn: DemotedTurn<'_, 'env, '_, '_, R, M, Self>,
-            f: impl FnOnce(Notified<S>) -> R + 'env,
-        ) -> (PollStep<R>, Option<M::Error>)
-        where
-            R: 'env,
-            M: Mode,
-        {
-            turn.poll_or_soft(move |raw| {
-                // SAFETY: Only tasks belonging to scheduler `S` are pushed into
-                // this runtime's `FairScheduler`.
-                f(unsafe { raw.into_notified() })
-            })
-        }
-    }
-
-    impl<S: Schedule> TokioDemotedSource<S> for Fifo<'_, FairFallbackQueue<'_>> {
-        type TaskGroup = ();
-
-        #[cfg(feature = "rt-multi-thread")]
-        #[inline(always)]
-        fn fair_worker_index<R, M: Mode>(
-            _driver: &TurnDriver<'_, '_, '_, R, M, Self>,
-        ) -> Option<usize> {
-            None
-        }
-
-        #[inline]
-        fn demoted_scheduled_at<R, M: Mode>(
-            turn: &DemotedTurn<'_, '_, '_, '_, R, M, Self>,
-        ) -> ScheduleLatencyInstant {
-            // SAFETY: Only tasks belonging to scheduler `S` are pushed into
-            // this runtime's `FairScheduler`.
-            unsafe { turn.task().as_notified_ref::<S>() }.get_scheduled_at()
-        }
-
-        #[inline(always)]
-        fn group_for_task(_task: &LocalNotified<S>) -> Option<Self::TaskGroup> {
-            None
-        }
-
-        #[inline]
-        fn poll_ready_or_soft<'env, R, M>(
-            turn: ReadyTurn<'_, 'env, '_, '_, R, M, Self>,
-            _group: Option<&Self::TaskGroup>,
-            f: impl FnOnce() -> R + 'env,
+        pub(crate) fn poll_ready_task_or_soft<'env, R: 'env>(
+            &self,
+            turn: TokioReadyTurn<'_, 'env, '_, '_, R, S>,
+            task: LocalNotified<S>,
+            f: impl FnOnce(LocalNotified<S>) -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> (PollStep<R>, Option<M::Error>)
+        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>)
         where
-            R: 'env,
-            M: Mode,
+            S: 'env,
         {
-            turn.poll_classified_or_soft(f, is_demoted)
+            let group = task.group().cloned();
+            turn.poll_group_classified_or_soft(group.as_ref(), move || f(task), is_demoted)
         }
 
         #[inline]
-        fn poll_demoted_or_soft<'env, R, M>(
-            turn: DemotedTurn<'_, 'env, '_, '_, R, M, Self>,
+        pub(crate) fn poll_demoted_or_soft<'env, R: 'env>(
+            &self,
+            turn: TokioDemotedTurn<'_, 'env, '_, '_, R, S>,
             f: impl FnOnce(Notified<S>) -> R + 'env,
-        ) -> (PollStep<R>, Option<M::Error>)
-        where
-            R: 'env,
-            M: Mode,
-        {
+        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>) {
             turn.poll_or_soft(move |raw| {
                 // SAFETY: Only tasks belonging to scheduler `S` are pushed into
                 // this runtime's `FairScheduler`.
@@ -314,6 +218,16 @@ cfg_preempt_fair! {
 }
 
 cfg_not_preempt_fair! {
+    use preempt_sched::driver::Fifo;
+    use preempt_sched::queue::FairQueue;
+
+    impl<S: Schedule> TokioDemotedFor for S {
+        type Source<'a>
+            = Fifo<'a, InjectFairQueue<S>>
+        where
+            Self: 'a;
+    }
+
     pub(crate) struct InjectFairQueue<S: Schedule>(crate::runtime::scheduler::Inject<S>);
 
     impl<S: Schedule> FairQueue for InjectFairQueue<S> {
@@ -390,46 +304,51 @@ cfg_not_preempt_fair! {
                 on_item(task);
             }
         }
-    }
 
-    impl<S: Schedule> TokioDemotedSource<S> for Fifo<'_, InjectFairQueue<S>> {
-        type TaskGroup = ();
+        #[cfg(feature = "rt-multi-thread")]
+        #[inline]
+        pub(crate) fn begin_handoff(&self, host: &Host<TokioMode>) -> WorkerHandoff {
+            host.begin_handoff()
+        }
 
         #[inline]
-        fn demoted_scheduled_at<R, M: Mode>(
-            turn: &DemotedTurn<'_, '_, '_, '_, R, M, Self>,
+        pub(crate) fn demoted_scheduled_at<R>(
+            &self,
+            turn: &TokioDemotedTurn<'_, '_, '_, '_, R, S>,
         ) -> ScheduleLatencyInstant {
             turn.task().get_scheduled_at()
         }
 
-        #[inline(always)]
-        fn group_for_task(_task: &LocalNotified<S>) -> Option<Self::TaskGroup> {
-            None
-        }
-
         #[inline]
-        fn poll_ready_or_soft<'env, R, M>(
-            turn: ReadyTurn<'_, 'env, '_, '_, R, M, Self>,
-            _group: Option<&Self::TaskGroup>,
+        pub(crate) fn poll_ready_or_soft<'env, R: 'env>(
+            &self,
+            turn: TokioReadyTurn<'_, 'env, '_, '_, R, S>,
             f: impl FnOnce() -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> (PollStep<R>, Option<M::Error>)
-        where
-            R: 'env,
-            M: Mode,
-        {
+        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>) {
             turn.poll_classified_or_soft(f, is_demoted)
         }
 
         #[inline]
-        fn poll_demoted_or_soft<'env, R, M>(
-            turn: DemotedTurn<'_, 'env, '_, '_, R, M, Self>,
-            f: impl FnOnce(Notified<S>) -> R + 'env,
-        ) -> (PollStep<R>, Option<M::Error>)
+        pub(crate) fn poll_ready_task_or_soft<'env, R: 'env>(
+            &self,
+            turn: TokioReadyTurn<'_, 'env, '_, '_, R, S>,
+            task: LocalNotified<S>,
+            f: impl FnOnce(LocalNotified<S>) -> R + 'env,
+            is_demoted: impl FnOnce(&R, bool) -> bool,
+        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>)
         where
-            R: 'env,
-            M: Mode,
+            S: 'env,
         {
+            turn.poll_classified_or_soft(move || f(task), is_demoted)
+        }
+
+        #[inline]
+        pub(crate) fn poll_demoted_or_soft<'env, R: 'env>(
+            &self,
+            turn: TokioDemotedTurn<'_, 'env, '_, '_, R, S>,
+            f: impl FnOnce(Notified<S>) -> R + 'env,
+        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>) {
             turn.poll_or_soft(f)
         }
     }

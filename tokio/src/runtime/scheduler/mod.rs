@@ -173,6 +173,31 @@ cfg_rt! {
             }
         }
 
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+        #[track_caller]
+        pub(crate) fn spawn_in_group<F>(
+            &self,
+            future: F,
+            id: Id,
+            spawned_at: SpawnLocation,
+            group: Arc<crate::runtime::preempt::task_group::TaskGroupInner>,
+        ) -> JoinHandle<F::Output>
+        where
+            F: Future + Send + 'static,
+            F::Output: Send + 'static,
+        {
+            match self {
+                Handle::CurrentThread(h) => {
+                    current_thread::Handle::spawn_in_group(h, future, id, spawned_at, group)
+                }
+
+                #[cfg(feature = "rt-multi-thread")]
+                Handle::MultiThread(h) => {
+                    multi_thread::Handle::spawn_in_group(h, future, id, spawned_at, group)
+                }
+            }
+        }
+
         /// Spawn a local task
         ///
         /// # Safety

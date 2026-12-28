@@ -571,6 +571,54 @@ impl Handle {
         F: crate::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        Self::spawn_inner(
+            me,
+            future,
+            id,
+            spawned_at,
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            None,
+        )
+    }
+
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    #[track_caller]
+    pub(crate) fn spawn_in_group<F>(
+        me: &Arc<Self>,
+        future: F,
+        id: crate::runtime::task::Id,
+        spawned_at: SpawnLocation,
+        group: Arc<crate::runtime::preempt::task_group::TaskGroupInner>,
+    ) -> JoinHandle<F::Output>
+    where
+        F: crate::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        Self::spawn_inner(me, future, id, spawned_at, Some(group))
+    }
+
+    #[track_caller]
+    fn spawn_inner<F>(
+        me: &Arc<Self>,
+        future: F,
+        id: crate::runtime::task::Id,
+        spawned_at: SpawnLocation,
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+        group: Option<Arc<crate::runtime::preempt::task_group::TaskGroupInner>>,
+    ) -> JoinHandle<F::Output>
+    where
+        F: crate::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+        let (handle, notified) = match group {
+            Some(group) => me
+                .shared
+                .owned
+                .bind_in_group(future, me.clone(), id, spawned_at, group),
+            None => me.shared.owned.bind(future, me.clone(), id, spawned_at),
+        };
+        #[cfg(not(all(tokio_unstable, feature = "preempt-fair", not(loom))))]
         let (handle, notified) = me.shared.owned.bind(future, me.clone(), id, spawned_at);
 
         me.task_hooks.spawn(&TaskMeta {
@@ -839,11 +887,7 @@ impl Schedule for Arc<Handle> {
     }
 
     cfg_preempt_fair! {
-        fn preemption_enabled(&self) -> bool {
-            self.shared.preempt.is_enabled()
-        }
-
-        fn fast_poll_threshold(&self) -> Duration {
+        fn mlfq_fast_poll_threshold(&self) -> Option<Duration> {
             self.shared.preempt.fast_poll_threshold()
         }
     }

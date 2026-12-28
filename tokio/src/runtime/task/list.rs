@@ -97,7 +97,35 @@ impl<S: 'static> OwnedTasks<S> {
         T::Output: Send + 'static,
     {
         let (task, notified, join) = super::new_task(task, scheduler, id, spawned_at);
-        let notified = unsafe { self.bind_inner(task, notified) };
+        let notified = unsafe {
+            self.bind_inner(
+                task,
+                notified,
+                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+                None,
+            )
+        };
+        (join, notified)
+    }
+
+    /// Binds the provided task to this `OwnedTasks` instance and attaches it to
+    /// `group` before publication.
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    pub(crate) fn bind_in_group<T>(
+        &self,
+        task: T,
+        scheduler: S,
+        id: super::Id,
+        spawned_at: SpawnLocation,
+        group: crate::loom::sync::Arc<crate::runtime::preempt::task_group::TaskGroupInner>,
+    ) -> (JoinHandle<T::Output>, Option<Notified<S>>)
+    where
+        S: Schedule,
+        T: Future + Send + 'static,
+        T::Output: Send + 'static,
+    {
+        let (task, notified, join) = super::new_task(task, scheduler, id, spawned_at);
+        let notified = unsafe { self.bind_inner(task, notified, Some(group)) };
         (join, notified)
     }
 
@@ -119,12 +147,25 @@ impl<S: 'static> OwnedTasks<S> {
         T::Output: 'static,
     {
         let (task, notified, join) = super::new_task(task, scheduler, id, spawned_at);
-        let notified = unsafe { self.bind_inner(task, notified) };
+        let notified = unsafe {
+            self.bind_inner(
+                task,
+                notified,
+                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+                None,
+            )
+        };
         (join, notified)
     }
 
     /// The part of `bind` that's the same for every type of future.
-    unsafe fn bind_inner(&self, task: Task<S>, notified: Notified<S>) -> Option<Notified<S>>
+    unsafe fn bind_inner(
+        &self,
+        task: Task<S>,
+        notified: Notified<S>,
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+        group: Option<crate::loom::sync::Arc<crate::runtime::preempt::task_group::TaskGroupInner>>,
+    ) -> Option<Notified<S>>
     where
         S: Schedule,
     {
@@ -133,7 +174,7 @@ impl<S: 'static> OwnedTasks<S> {
             // to the field.
             task.header().set_owner_id(self.id);
             #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-            if let Some(group) = crate::runtime::preempt::task_group::take_pending_spawn_group() {
+            if let Some(group) = group {
                 task.header().fair.set_group(group);
             }
         }
@@ -278,10 +319,6 @@ impl<S: 'static> LocalOwnedTasks<S> {
             // safety: We just created the task, so we have exclusive access
             // to the field.
             task.header().set_owner_id(self.id);
-            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-            if let Some(group) = crate::runtime::preempt::task_group::take_pending_spawn_group() {
-                task.header().fair.set_group(group);
-            }
         }
 
         if self.is_closed() {

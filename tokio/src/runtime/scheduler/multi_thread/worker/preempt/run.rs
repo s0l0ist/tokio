@@ -9,13 +9,13 @@ use super::startup::StartupToken;
 use crate::loom::sync::Arc;
 use crate::runtime::context;
 use crate::runtime::preempt::{
-    is_io_or_time_enabled, record_poll_step_metrics, TokioDemotedSource, TurnDriverVisitor,
+    is_io_or_time_enabled, record_poll_step_metrics, TokioDemotedTurn, TokioReadyTurn,
+    TokioResumeTurn, TokioTurnDriver,
 };
 use crate::runtime::task;
 use crate::task::coop;
 
-use preempt::worker::Mode;
-use preempt_sched::driver::{DemotedTurn, PollStep, ReadyTurn, ResumeTurn, Turn, TurnDriver};
+use preempt_sched::driver::{PollStep, Turn};
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -80,19 +80,18 @@ fn run_task_closure(
         .1
 }
 
-fn poll_ready_turn<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>(
+fn poll_ready_turn<'cx, 'w, 'slot>(
     cx: &'cx Context,
     budget: coop::Budget,
-    turn: ReadyTurn<'_, 'cx, 'w, 'slot, coop::Budget, M, D>,
+    turn: TokioReadyTurn<'_, 'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
     task: task::LocalNotified<Arc<Handle>>,
     task_schedule_latency: Option<Duration>,
 ) -> (PollStep<coop::Budget>, bool) {
-    let group = D::group_for_task(&task);
     let scope = context::DemotionScope::enter();
-    let (step, fallback_err) = D::poll_ready_or_soft(
+    let (step, fallback_err) = cx.worker.handle.shared.preempt.poll_ready_task_or_soft(
         turn,
-        group.as_ref(),
-        move || run_task_closure(cx, task, budget, task_schedule_latency),
+        task,
+        move |task| run_task_closure(cx, task, budget, task_schedule_latency),
         |_, _| context::is_poll_demoted(),
     );
     let _ = scope.finish();
@@ -132,10 +131,10 @@ impl<'cx> RunnerState<'cx> {
             .inc_hard_preempt_fallback_count();
     }
 
-    fn poll_resume_turn<'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>(
+    fn poll_resume_turn<'w, 'slot>(
         &self,
         mut core: Box<Core>,
-        turn: ResumeTurn<'_, 'cx, 'w, 'slot, coop::Budget, M, D>,
+        turn: TokioResumeTurn<'_, 'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
         remaining_suspended: usize,
     ) -> PollStep<coop::Budget> {
         if let Some(lifo_task) = core.lifo_slot.take() {
@@ -159,15 +158,21 @@ impl<'cx> RunnerState<'cx> {
         step
     }
 
-    fn poll_demoted_turn<'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>(
+    fn poll_demoted_turn<'w, 'slot>(
         &mut self,
         core: Box<Core>,
-        turn: DemotedTurn<'_, 'cx, 'w, 'slot, coop::Budget, M, D>,
+        turn: TokioDemotedTurn<'_, 'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
     ) -> (PollStep<coop::Budget>, bool) {
         if self.cx.worker.handle.shared.preempt.has_demoted() {
             self.cx.worker.handle.notify_parked_local();
         }
-        let schedule_latency_context = D::demoted_scheduled_at(&turn)
+        let schedule_latency_context = self
+            .cx
+            .worker
+            .handle
+            .shared
+            .preempt
+            .demoted_scheduled_at(&turn)
             .prepare(self.cx.worker.handle.shared.schedule_latency_start);
         let task_schedule_latency =
             prepare_poll_frame(self.cx, core, schedule_latency_context, false);
@@ -176,27 +181,33 @@ impl<'cx> RunnerState<'cx> {
         let cx = self.cx;
         let budget = self.budget;
         let scope = context::DemotionScope::enter();
-        let (step, fallback_err) = D::poll_demoted_or_soft(turn, move |task| {
-            let task = cx.worker.handle.shared.owned.assert_owner(task);
-            run_task_closure(cx, task, budget, task_schedule_latency)
-        });
+        let (step, fallback_err) =
+            cx.worker
+                .handle
+                .shared
+                .preempt
+                .poll_demoted_or_soft(turn, move |task| {
+                    let task = cx.worker.handle.shared.owned.assert_owner(task);
+                    run_task_closure(cx, task, budget, task_schedule_latency)
+                });
         let _ = scope.finish();
         (step, fallback_err.is_some())
     }
 }
 
-struct PreemptRunner<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>> {
+struct PreemptRunner<'cx, 'w, 'slot> {
     state: RunnerState<'cx>,
-    driver: TurnDriver<'cx, 'w, 'slot, coop::Budget, M, D>,
+    driver: TokioTurnDriver<'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
 }
 
-impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
-    PreemptRunner<'cx, 'w, 'slot, M, D>
-{
-    fn new(cx: &'cx Context, driver: TurnDriver<'cx, 'w, 'slot, coop::Budget, M, D>) -> Self {
+impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
+    fn new(
+        cx: &'cx Context,
+        driver: TokioTurnDriver<'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
+    ) -> Self {
         #[cfg(feature = "preempt-fair")]
         cx.preempt
-            .set_fair_worker_index(D::fair_worker_index(&driver));
+            .set_fair_worker_index(cx.worker.handle.shared.preempt.fair_worker_index(&driver));
         Self {
             state: RunnerState {
                 cx,
@@ -258,8 +269,7 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
         };
         if self.state.cx.preempt.take_reclaimed_handoff() {
             self.sync_local_work(&core);
-            self.driver.on_untracked_gap();
-            self.driver.resync_suspended_floor();
+            self.driver.reclaim_handoff();
             self.sync_suspended_metrics();
         }
         if step.signaled() || step.is_suspended() {
@@ -466,6 +476,9 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
                 let (step, fallback) = self.state.poll_demoted_turn(core, turn);
                 Outcome::Demoted(step, fallback)
             }
+            Turn::ExternalDemoted(_) => {
+                unreachable!("multi_thread does not use external demoted turns")
+            }
             Turn::Idle => {
                 core.run_queue.push_back_or_overflow(
                     task,
@@ -506,6 +519,9 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
             Turn::Demoted(turn) => {
                 let (step, fallback) = self.state.poll_demoted_turn(core, turn);
                 Outcome::Demoted(step, fallback)
+            }
+            Turn::ExternalDemoted(_) => {
+                unreachable!("multi_thread does not use external demoted turns")
             }
             Turn::Ready(_) | Turn::Idle => Outcome::None(core),
         };
@@ -693,38 +709,15 @@ impl Drop for RestoreCoreOnUnwind<'_> {
     }
 }
 
-struct WorkerVisitor<'cx, 'guard> {
-    cx: &'cx Context,
-    core_guard: &'guard mut RestoreCoreOnUnwind<'cx>,
-    #[cfg(feature = "preempt-hard")]
-    startup: &'guard mut Option<StartupToken>,
-}
-
-impl<'cx> TurnDriverVisitor<'cx, coop::Budget, Arc<Handle>> for WorkerVisitor<'cx, '_> {
-    type Output = ();
-
-    fn visit<'w, 'slot, M, D>(self, driver: TurnDriver<'cx, 'w, 'slot, coop::Budget, M, D>)
-    where
-        M: Mode,
-        D: TokioDemotedSource<Arc<Handle>>,
-    {
-        let _reset = ResetRunnerGuard(self.cx);
-        #[cfg(feature = "preempt-hard")]
-        if let Some(token) = self.startup.take() {
-            token.notify_ready();
-        }
-        let core = self.core_guard.take();
-        let runner = PreemptRunner::new(self.cx, driver);
-        runner.run_loop(core);
-    }
-}
-
 impl Context {
-    pub(in super::super) fn run_preempt(&self, core: Box<Core>) {
-        // Declare `startup` before `core_guard` so an unwind restores `core`
-        // BEFORE dropping `startup`'s channel sender and unblocking launch.
-        #[cfg(feature = "preempt-hard")]
-        let mut startup = StartupToken::take_current();
+    pub(in super::super) fn run_preempt(
+        &self,
+        core: Box<Core>,
+        #[cfg(feature = "preempt-hard")] mut startup: Option<StartupToken>,
+    ) {
+        // `startup` is already in scope before `core_guard` so an unwind
+        // restores `core` BEFORE dropping `startup`'s channel sender and
+        // unblocking launch.
         #[cfg(feature = "preempt-hard")]
         let is_initial = startup.is_some();
         #[cfg(not(feature = "preempt-hard"))]
@@ -740,11 +733,14 @@ impl Context {
                 #[cfg(feature = "preempt-hard")]
                 self.worker.handle.shared.worker_metrics[idx].inc_hard_preempt_fallback_count();
             },
-            WorkerVisitor {
-                cx: self,
-                core_guard: &mut core_guard,
+            |driver| {
+                let _reset = ResetRunnerGuard(self);
                 #[cfg(feature = "preempt-hard")]
-                startup: &mut startup,
+                if let Some(token) = startup.take() {
+                    token.notify_ready();
+                }
+                let core = core_guard.take();
+                PreemptRunner::new(self, driver).run_loop(core);
             },
         );
 

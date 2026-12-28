@@ -15,9 +15,10 @@
 pub use config::PreemptionConfig;
 pub use preempt::monitor::{ClockMode, Monitor, PreemptAction, Schedule, WorkerSnapshot};
 pub use preempt::slot::{
-    checkpoint, exempt, is_requested, poll_proceed, set_local_work, Slot, SlotRegistry,
+    checkpoint, exempt, is_requested, poll_proceed, set_local_work, should_yield, Slot,
+    SlotRegistry,
 };
-pub use preempt::worker::{Mode, SoftMode};
+pub use preempt::worker::{AnyMode, LostWorkerGuard, Mode, SoftMode, WorkerHandoff};
 cfg_preempt_hard! {
     pub use preempt::defer;
     #[cfg(unix)]
@@ -42,12 +43,13 @@ cfg_preempt_fair! {
 #[cfg(all(test, tokio_unstable, feature = "preempt-hard", not(loom)))]
 mod tests;
 
-pub(crate) use demoted::TokioDemotedSource;
+pub(crate) use demoted::{
+    TokioDemotedTurn, TokioExternalDemotedTurn, TokioReadyTurn, TokioResumeTurn, TokioTurnDriver,
+};
 #[cfg(feature = "rt-multi-thread")]
 pub(crate) use host::PreemptSliceMetrics;
 pub(crate) use host::{
     is_io_or_time_enabled, record_poll_step_metrics, PreemptHost, PreemptRuntime,
-    TurnDriverVisitor,
 };
 
 impl crate::runtime::Builder {
@@ -93,8 +95,13 @@ cfg_preempt_hard! {
 
     pub(crate) type TokioTls = ((BudgetTls, ScopeStack), TokioTaskTls);
     pub(crate) const TOKIO_TLS: TokioTls = ((BudgetTls, ScopeStack), TokioTaskTls);
+    pub(crate) type TokioMode = AnyMode<TokioTls>;
+}
+
+cfg_not_preempt_hard! {
+    pub(crate) type TokioTls = ();
+    pub(crate) const TOKIO_TLS: TokioTls = ();
+    pub(crate) type TokioMode = AnyMode<()>;
 }
 
 pub(crate) use preempt::monitor::ActivityParkGuard;
-#[cfg(feature = "rt-multi-thread")]
-pub(crate) use preempt::monitor::OwnedActivityParkGuard;

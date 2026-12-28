@@ -1,34 +1,21 @@
 //! Synchronous initial worker startup handshake propagating hard-preemption
 //! setup errors back to `Builder::build`.
 
-use super::super::{run, Launch, Worker};
+use super::super::{run_with_startup, Launch};
 
-use crate::loom::sync::Arc;
 use crate::runtime::{self, blocking};
 use crate::util::trace::SpawnMeta;
 
-use std::cell::RefCell;
 use std::io;
 use std::sync::mpsc;
 
-thread_local! {
-    static STARTUP_TOKEN: RefCell<Option<StartupToken>> = const { RefCell::new(None) };
-}
-
-/// Per-worker startup notification handle passed via thread-local into
-/// `run_preempt`. Dropping an unnotified token during normal exit notifies
-/// readiness so early exits never hang [`StartupHandshake::wait`], whereas
-/// unwinding drops the sender without sending so `wait` detects the crash.
-pub(super) struct StartupToken(Option<mpsc::Sender<io::Result<()>>>);
+/// Per-worker startup notification handle passed directly into `run_preempt`.
+/// Dropping an unnotified token during normal exit notifies readiness so early
+/// exits never hang [`StartupHandshake::wait`], whereas unwinding drops the
+/// sender without sending so `wait` detects the crash.
+pub(in super::super) struct StartupToken(Option<mpsc::Sender<io::Result<()>>>);
 
 impl StartupToken {
-    pub(super) fn take_current() -> Option<Self> {
-        STARTUP_TOKEN
-            .try_with(|cell| cell.borrow_mut().take())
-            .ok()
-            .flatten()
-    }
-
     pub(super) fn notify_ready(mut self) {
         if let Some(tx) = self.0.take() {
             let _ = tx.send(Ok(()));
@@ -106,23 +93,6 @@ impl StartupHandshake {
     }
 }
 
-fn run_with_startup(worker: Arc<Worker>, token: StartupToken) {
-    struct ClearToken;
-    impl Drop for ClearToken {
-        fn drop(&mut self) {
-            let _ = STARTUP_TOKEN.try_with(|cell| {
-                let _ = cell.borrow_mut().take();
-            });
-        }
-    }
-
-    let _ = STARTUP_TOKEN.try_with(|cell| {
-        *cell.borrow_mut() = Some(token);
-    });
-    let _clear = ClearToken;
-    run(worker);
-}
-
 fn shutdown_cores(launch: Launch) {
     for worker in launch.0 {
         if let Some(mut core) = worker.core.take() {
@@ -139,7 +109,7 @@ pub(in super::super) fn launch_hard(launch: Launch) -> io::Result<()> {
     for worker in &launch.0 {
         let worker_to_run = worker.clone();
         let token = startup.token();
-        let job = move || run_with_startup(worker_to_run, token);
+        let job = move || run_with_startup(worker_to_run, Some(token));
         let fn_size = size_of_val(&job);
         let (_, result) = rt.inner.blocking_spawner().spawn_blocking_inner(
             job,

@@ -381,6 +381,41 @@ impl Handle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        self.spawn_named_inner(
+            future,
+            meta,
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            None,
+        )
+    }
+
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    #[track_caller]
+    pub(crate) fn spawn_named_in_group<F>(
+        &self,
+        future: F,
+        meta: SpawnMeta<'_>,
+        group: crate::loom::sync::Arc<crate::runtime::preempt::task_group::TaskGroupInner>,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_named_inner(future, meta, Some(group))
+    }
+
+    #[track_caller]
+    fn spawn_named_inner<F>(
+        &self,
+        future: F,
+        meta: SpawnMeta<'_>,
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+        group: Option<crate::loom::sync::Arc<crate::runtime::preempt::task_group::TaskGroupInner>>,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         let id = crate::runtime::task::Id::next();
         #[cfg(all(
             tokio_unstable,
@@ -397,6 +432,10 @@ impl Handle {
         let future = super::task::trace::Trace::root(future);
         #[cfg(all(tokio_unstable, feature = "tracing"))]
         let future = crate::util::trace::task(future, "task", meta, id.as_u64());
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+        if let Some(group) = group {
+            return self.inner.spawn_in_group(future, id, meta.spawned_at, group);
+        }
         self.inner.spawn(future, id, meta.spawned_at)
     }
 

@@ -279,55 +279,67 @@ fn loom_sync_locks_and_condvar_defer_preemption() {
 #[cfg(all(feature = "preempt-hard", feature = "preempt-fair"))]
 fn tokio_task_tls_preserves_hard_suspended_and_unconstrained_pending() {
     let tls = TokioTaskTls;
+    let clean = context::FairPollTls::default();
 
     // Ensure clean starting poll-scoped TLS state.
-    let _ = context::replace_poll_hard_suspended(false);
-    let _ = context::replace_poll_unconstrained_pending(false);
+    let _ = context::replace_fair_poll_tls(clean);
 
     // 1. Capture an inner task snapshot with `unconstrained_pending = true`
     //    and `hard_suspended = false`.
     context::set_poll_unconstrained_pending(true);
     let saved_inner = tls.save_and_reset();
-    assert!(!context::replace_poll_hard_suspended(false));
-    assert!(!context::replace_poll_unconstrained_pending(false));
+    let cur = context::replace_fair_poll_tls(clean);
+    assert!(!cur.hard_suspended);
+    assert!(!cur.unconstrained_pending);
 
     // `with_saved` (simulating `OuterTlsGuard`) preserves outer
     // `hard_suspended == false` and isolates `unconstrained_pending` between
     // outer and inner saved snapshots.
     let ((), updated_inner) = tls.with_saved(saved_inner, || {
-        assert!(!context::replace_poll_hard_suspended(false));
-        assert!(context::replace_poll_unconstrained_pending(true));
+        let inner = context::replace_fair_poll_tls(context::FairPollTls {
+            unconstrained_pending: true,
+            ..clean
+        });
+        assert!(!inner.hard_suspended);
+        assert!(inner.unconstrained_pending);
         context::set_poll_unconstrained_pending(false);
     });
-    assert!(!context::replace_poll_hard_suspended(false));
-    assert!(!context::replace_poll_unconstrained_pending(false));
+    let cur = context::replace_fair_poll_tls(clean);
+    assert!(!cur.hard_suspended);
+    assert!(!cur.unconstrained_pending);
 
     // Reverse isolation: outer has `unconstrained_pending == true`, while
     // `updated_inner` has `unconstrained_pending == false`.
     context::set_poll_unconstrained_pending(true);
     let ((), mut suspended_inner) = tls.with_saved(updated_inner, || {
-        assert!(!context::replace_poll_hard_suspended(false));
-        assert!(!context::replace_poll_unconstrained_pending(false));
+        let inner = context::replace_fair_poll_tls(clean);
+        assert!(!inner.hard_suspended);
+        assert!(!inner.unconstrained_pending);
     });
-    assert!(!context::replace_poll_hard_suspended(false));
-    assert!(context::replace_poll_unconstrained_pending(true));
+    let cur = context::replace_fair_poll_tls(clean);
+    assert!(!cur.hard_suspended);
+    assert!(cur.unconstrained_pending);
 
     // 2. Calling `on_suspend(&mut saved)` marks `saved` so `restore(saved)`
     //    sets `hard_suspended == true`, while restoring outer TLS afterwards
     //    restores `hard_suspended == false` and outer `unconstrained_pending`.
     tls.on_suspend(&mut suspended_inner);
 
+    context::set_poll_unconstrained_pending(true);
     let outer = tls.save_and_reset();
-    assert!(!context::replace_poll_hard_suspended(false));
-    assert!(!context::replace_poll_unconstrained_pending(false));
+    let cur = context::replace_fair_poll_tls(clean);
+    assert!(!cur.hard_suspended);
+    assert!(!cur.unconstrained_pending);
 
     tls.restore(suspended_inner);
-    assert!(context::replace_poll_hard_suspended(true));
-    assert!(!context::replace_poll_unconstrained_pending(false));
+    let cur = context::replace_fair_poll_tls(clean);
+    assert!(cur.hard_suspended);
+    assert!(!cur.unconstrained_pending);
 
     tls.restore(outer);
-    assert!(!context::replace_poll_hard_suspended(false));
-    assert!(context::replace_poll_unconstrained_pending(false));
+    let cur = context::replace_fair_poll_tls(clean);
+    assert!(!cur.hard_suspended);
+    assert!(cur.unconstrained_pending);
 
     // Verify tuple `TOKIO_TLS` forwards `on_suspend` and `with_saved` preserves
     // outer `hard_suspended == false` across a suspended inner resume.
@@ -335,9 +347,14 @@ fn tokio_task_tls_preserves_hard_suspended_and_unconstrained_pending() {
     TOKIO_TLS.on_suspend(&mut inner_for_tuple);
     context::set_poll_unconstrained_pending(true);
     let ((), _resumed) = TOKIO_TLS.with_saved(inner_for_tuple, || {
-        assert!(context::replace_poll_hard_suspended(true));
-        assert!(!context::replace_poll_unconstrained_pending(false));
+        let inner = context::replace_fair_poll_tls(context::FairPollTls {
+            hard_suspended: true,
+            ..clean
+        });
+        assert!(inner.hard_suspended);
+        assert!(!inner.unconstrained_pending);
     });
-    assert!(!context::replace_poll_hard_suspended(false));
-    assert!(context::replace_poll_unconstrained_pending(false));
+    let cur = context::replace_fair_poll_tls(clean);
+    assert!(!cur.hard_suspended);
+    assert!(cur.unconstrained_pending);
 }

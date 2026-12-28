@@ -1,21 +1,18 @@
 //! Runtime-level preemption host port ([`PreemptHost`]) and shared runtime
 //! state ([`PreemptRuntime`]).
 
-use super::demoted::{DemotedState, TokioDemotedSource};
-use super::ActivityParkGuard;
-#[cfg(feature = "rt-multi-thread")]
-use super::OwnedActivityParkGuard;
-#[cfg(feature = "preempt-hard")]
-use super::TokioTls;
+use super::demoted::{DemotedState, TokioDemotedTurn, TokioReadyTurn, TokioTurnDriver};
+use super::{ActivityParkGuard, TokioMode};
 use crate::loom::sync::Arc;
-use crate::runtime::task::{Notified, Schedule};
+use crate::runtime::metrics::ScheduleLatencyInstant;
+use crate::runtime::task::{LocalNotified, Notified, Schedule};
 use crate::runtime::{context, driver, Config, MetricsBatch};
 use crate::task::coop;
 
 use preempt::monitor::{ClockMode, DEFAULT_TICK_INTERVAL};
-#[cfg(feature = "preempt-hard")]
-use preempt::worker::{HardError, HardMode};
-use preempt::worker::{Mode, SoftMode, Worker};
+#[cfg(feature = "rt-multi-thread")]
+use preempt::worker::WorkerHandoff;
+use preempt::worker::{Mode, Worker};
 use preempt::Host;
 use preempt_sched::driver::{PollStep, TurnDriver};
 use preempt_sched::pacer::{DemotionBudget, DEFAULT_SUSPENDED_CAP};
@@ -25,10 +22,7 @@ use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-#[cfg(feature = "preempt-hard")]
-pub(crate) type WorkerEnterError = HardError;
-#[cfg(not(feature = "preempt-hard"))]
-pub(crate) type WorkerEnterError = std::convert::Infallible;
+pub(crate) type WorkerEnterError = <TokioMode as Mode>::Error;
 
 /// Worker-local preemption counters updated after each poll or resume slice.
 pub(crate) trait PreemptSliceMetrics {
@@ -102,77 +96,11 @@ pub(crate) trait PreemptHost: Schedule + Sized {
     fn has_global_work(&self) -> bool;
 }
 
-/// Concrete compile-time monomorphized host wrapper storing either
-/// `Host<SoftMode>` or (under `preempt-hard`) `Host<HardMode<TokioTls>>`.
-pub(crate) enum TokioHost {
-    Soft(Host<SoftMode>),
-    #[cfg(feature = "preempt-hard")]
-    Hard(Host<HardMode<TokioTls>>),
-}
-
-impl TokioHost {
-    #[inline]
-    fn slice(&self) -> Duration {
-        match self {
-            Self::Soft(host) => host.slice(),
-            #[cfg(feature = "preempt-hard")]
-            Self::Hard(host) => host.slice(),
-        }
-    }
-
-    #[inline]
-    fn clock_mode(&self) -> ClockMode {
-        match self {
-            Self::Soft(host) => host.clock_mode(),
-            #[cfg(feature = "preempt-hard")]
-            Self::Hard(host) => host.clock_mode(),
-        }
-    }
-
-    #[cfg(all(feature = "rt-multi-thread", feature = "preempt-hard"))]
-    #[inline]
-    fn is_hard(&self) -> bool {
-        match self {
-            Self::Soft(_) => false,
-            Self::Hard(host) => host.is_hard(),
-        }
-    }
-
-    #[inline]
-    fn park_guard(&self) -> Option<ActivityParkGuard<'_>> {
-        match self {
-            Self::Soft(host) => host.park_guard(),
-            #[cfg(feature = "preempt-hard")]
-            Self::Hard(host) => host.park_guard(),
-        }
-    }
-
-    #[cfg(feature = "rt-multi-thread")]
-    #[inline]
-    fn owned_park_guard(&self) -> Option<OwnedActivityParkGuard> {
-        match self {
-            Self::Soft(host) => host.owned_park_guard(),
-            #[cfg(feature = "preempt-hard")]
-            Self::Hard(host) => host.owned_park_guard(),
-        }
-    }
-}
-
-/// Callback receiving a monomorphized [`TurnDriver`] inside a worker thread
-/// scope entered via [`PreemptRuntime::run_worker`].
-pub(crate) trait TurnDriverVisitor<'env, R: 'env, H: PreemptHost> {
-    type Output;
-
-    fn visit<'w, 'slot, M, D>(self, driver: TurnDriver<'env, 'w, 'slot, R, M, D>) -> Self::Output
-    where
-        M: Mode,
-        D: TokioDemotedSource<H>;
-}
-
 /// Unified scheduler-level preemption core shared by `current_thread` and
-/// `multi_thread`, pairing [`TokioHost`] with [`DemotedState`].
+/// `multi_thread`, pairing [`Host<TokioMode>`] with [`DemotedState`].
 pub(crate) struct PreemptRuntime<H: PreemptHost> {
-    host: OnceLock<TokioHost>,
+    enabled: bool,
+    host: OnceLock<Host<TokioMode>>,
     slice: Duration,
     demotion_budget: DemotionBudget,
     suspended_cap: NonZeroUsize,
@@ -181,6 +109,7 @@ pub(crate) struct PreemptRuntime<H: PreemptHost> {
 
 impl<H: PreemptHost> PreemptRuntime<H> {
     pub(crate) fn new(slot_capacity: usize, config: &Config) -> Self {
+        let enabled = config.preemption.is_some();
         let (slice, demotion_budget, suspended_cap) = match config.preemption {
             Some(ref cfg) => (
                 cfg.slice(),
@@ -194,6 +123,7 @@ impl<H: PreemptHost> PreemptRuntime<H> {
             ),
         };
         Self {
+            enabled,
             host: OnceLock::new(),
             slice,
             demotion_budget,
@@ -223,154 +153,122 @@ impl<H: PreemptHost> PreemptRuntime<H> {
 
     #[inline]
     pub(crate) fn is_enabled(&self) -> bool {
-        self.host.get().is_some()
+        self.enabled
     }
 
     #[cfg(all(feature = "rt-multi-thread", feature = "preempt-hard"))]
     #[inline]
     pub(crate) fn is_hard(&self) -> bool {
-        self.host.get().is_some_and(TokioHost::is_hard)
+        self.host.get().is_some_and(Host::is_hard)
     }
 
     #[inline]
     pub(crate) fn slice(&self) -> Duration {
-        self.host.get().map_or(self.slice, TokioHost::slice)
+        self.host.get().map_or(self.slice, Host::slice)
     }
 
     #[inline]
     pub(crate) fn clock_mode(&self) -> ClockMode {
-        self.host
-            .get()
-            .map_or(ClockMode::Wall, TokioHost::clock_mode)
-    }
-
-    #[inline]
-    pub(crate) fn demotion_budget(&self) -> DemotionBudget {
-        self.demotion_budget
+        self.host.get().map_or(ClockMode::Wall, Host::clock_mode)
     }
 
     #[inline]
     pub(crate) fn park_guard(&self, duration: Option<Duration>) -> Option<ActivityParkGuard<'_>> {
-        if !duration.is_none_or(|d| !d.is_zero()) {
+        if !self.enabled || !duration.is_none_or(|d| !d.is_zero()) {
             return None;
         }
-        self.host.get().and_then(TokioHost::park_guard)
+        self.host.get().and_then(Host::park_guard)
     }
 
     #[cfg(feature = "rt-multi-thread")]
     #[inline]
-    pub(crate) fn owned_park_guard(&self) -> Option<OwnedActivityParkGuard> {
-        self.host.get().and_then(TokioHost::owned_park_guard)
+    pub(crate) fn begin_handoff(
+        &self,
+        #[cfg(feature = "preempt-fair")] fair_worker_index: Option<usize>,
+    ) -> Option<WorkerHandoff> {
+        if !self.enabled {
+            return None;
+        }
+        let host = self.host.get()?;
+        #[cfg(feature = "preempt-fair")]
+        {
+            Some(self.demoted.begin_handoff(host, fair_worker_index))
+        }
+        #[cfg(not(feature = "preempt-fair"))]
+        {
+            Some(self.demoted.begin_handoff(host))
+        }
     }
 
-    fn enter_driver<'env, R: 'env, M: Mode, V: TurnDriverVisitor<'env, R, H>>(
+    fn enter_driver<'env, R: 'env, O>(
         &self,
-        worker: &mut Worker<'_, M>,
-        visitor: V,
-    ) -> V::Output {
+        worker: &mut Worker<'_, TokioMode>,
+        f: impl FnOnce(TokioTurnDriver<'env, '_, '_, R, H>) -> O,
+    ) -> O {
         let slice = self.slice();
         let clock_mode = self.clock_mode();
         let budget = self.demotion_budget;
         let cap = self.suspended_cap;
 
         #[cfg(feature = "preempt-fair")]
-        {
-            match self.demoted.register_worker(clock_mode) {
-                Ok(fair_worker) => {
-                    let driver = TurnDriver::fair(worker, fair_worker, slice)
-                        .with_budget(budget)
-                        .with_suspended_cap(cap);
-                    visitor.visit(driver)
-                }
-                Err(_) => {
-                    let fallback = self.demoted.fallback_queue();
-                    let driver = TurnDriver::fifo(worker, &fallback, slice, clock_mode)
-                        .with_budget(budget)
-                        .with_suspended_cap(cap);
-                    visitor.visit(driver)
-                }
-            }
-        }
+        let driver = TurnDriver::fair(worker, self.demoted.register_worker(clock_mode), slice)
+            .with_budget(budget)
+            .with_suspended_cap(cap);
 
         #[cfg(not(feature = "preempt-fair"))]
-        {
-            let driver = TurnDriver::fifo(worker, self.demoted.queue(), slice, clock_mode)
-                .with_budget(budget)
-                .with_suspended_cap(cap);
-            visitor.visit(driver)
-        }
+        let driver = TurnDriver::fifo(worker, self.demoted.queue(), slice, clock_mode)
+            .with_budget(budget)
+            .with_suspended_cap(cap);
+
+        f(driver)
     }
 
     /// Registers the calling OS thread on the configured [`Host`], creates its
-    /// [`TurnDriver`], and invokes `visitor`.
+    /// concrete [`TokioTurnDriver`], and invokes `f`.
     ///
     /// When `allow_soft_fallback` is `true` and OS hard-preemption worker entry
     /// fails (for example on a replacement `block_in_place` thread or nested
-    /// `current_thread::block_on`), runs `on_soft_fallback` and falls back to
-    /// `SoftMode` on the same [`SlotRegistry`] and `Sysmon` activity.
-    pub(crate) fn run_worker<'env, R: 'env, V: TurnDriverVisitor<'env, R, H>>(
+    /// `current_thread::block_on`), runs `on_soft_fallback` and falls back
+    /// inline to cooperative execution on the same `Worker<'_, TokioMode>`
+    /// type.
+    pub(crate) fn run_worker<'env, R: 'env, O>(
         &self,
         allow_soft_fallback: bool,
         on_soft_fallback: impl FnOnce(),
-        visitor: V,
-    ) -> Option<Result<V::Output, WorkerEnterError>> {
+        f: impl FnOnce(TokioTurnDriver<'env, '_, '_, R, H>) -> O,
+    ) -> Option<Result<O, WorkerEnterError>> {
         let host = self.host.get()?;
-        match host {
-            TokioHost::Soft(host) => {
-                let _ = (allow_soft_fallback, on_soft_fallback);
-                Some(Ok(host.run_soft_worker(|worker| {
-                    self.enter_driver(worker, visitor)
-                })))
-            }
-            #[cfg(feature = "preempt-hard")]
-            TokioHost::Hard(host) => {
-                let mut visitor = Some(visitor);
-                match host.run_worker(|worker| {
-                    let v = visitor.take().expect("visitor consumed once");
-                    self.enter_driver(worker, v)
-                }) {
-                    Ok(out) => Some(Ok(out)),
-                    Err(_err) if allow_soft_fallback => {
-                        on_soft_fallback();
-                        let v = visitor
-                            .take()
-                            .expect("visitor unused when hard worker entry fails");
-                        Some(Ok(
-                            host.run_soft_worker(|worker| self.enter_driver(worker, v))
-                        ))
-                    }
-                    Err(err) => Some(Err(err)),
+        if allow_soft_fallback {
+            Some(Ok(host.run_worker_or_soft(|worker, fallback_err| {
+                if fallback_err.is_some() {
+                    on_soft_fallback();
                 }
-            }
+                self.enter_driver(worker, f)
+            })))
+        } else {
+            Some(host.run_worker(|worker| self.enter_driver(worker, f)))
         }
     }
 
     /// Registers the calling OS thread on the configured [`Host`] in
-    /// cooperative (`SoftMode`) execution mode, creates its [`TurnDriver`],
-    /// and invokes `visitor`.
+    /// cooperative (`Soft`) execution mode, creates its [`TokioTurnDriver`],
+    /// and invokes `f`.
     ///
     /// Used when `current_thread::block_on` is entered inside an outer
     /// `task_local!` `sync_scope` or active `taskdump` trace so hard
     /// preemption never switches stacks or disturbs caller-stack TLS frames.
     #[cfg(feature = "preempt-hard")]
-    pub(crate) fn run_soft_worker<'env, R: 'env, V: TurnDriverVisitor<'env, R, H>>(
+    pub(crate) fn run_soft_worker<'env, R: 'env, O>(
         &self,
-        visitor: V,
-    ) -> Option<V::Output> {
+        f: impl FnOnce(TokioTurnDriver<'env, '_, '_, R, H>) -> O,
+    ) -> Option<O> {
         let host = self.host.get()?;
-        match host {
-            TokioHost::Soft(host) => {
-                Some(host.run_soft_worker(|worker| self.enter_driver(worker, visitor)))
-            }
-            TokioHost::Hard(host) => {
-                Some(host.run_soft_worker(|worker| self.enter_driver(worker, visitor)))
-            }
-        }
+        Some(host.run_worker_soft(|worker| self.enter_driver(worker, f)))
     }
 
     #[inline]
     pub(crate) fn has_demoted(&self) -> bool {
-        self.demoted.has_tasks()
+        self.enabled && self.demoted.has_tasks()
     }
 
     #[inline]
@@ -437,13 +335,58 @@ impl<H: PreemptHost> PreemptRuntime<H> {
         self.demoted.drain(on_item);
     }
 
-    #[cfg(all(feature = "rt-multi-thread", feature = "preempt-fair"))]
     #[inline]
-    pub(crate) fn detach_worker(&self, fair_worker_index: usize) {
-        self.demoted.detach_worker(fair_worker_index);
+    pub(crate) fn demoted_scheduled_at<R>(
+        &self,
+        turn: &TokioDemotedTurn<'_, '_, '_, '_, R, H>,
+    ) -> ScheduleLatencyInstant {
+        self.demoted.demoted_scheduled_at(turn)
+    }
+
+    #[inline]
+    pub(crate) fn poll_ready_or_soft<'env, R: 'env>(
+        &self,
+        turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
+        f: impl FnOnce() -> R + 'env,
+        is_demoted: impl FnOnce(&R, bool) -> bool,
+    ) -> (PollStep<R>, Option<WorkerEnterError>) {
+        self.demoted.poll_ready_or_soft(turn, f, is_demoted)
+    }
+
+    #[inline]
+    pub(crate) fn poll_ready_task_or_soft<'env, R: 'env>(
+        &self,
+        turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
+        task: LocalNotified<H>,
+        f: impl FnOnce(LocalNotified<H>) -> R + 'env,
+        is_demoted: impl FnOnce(&R, bool) -> bool,
+    ) -> (PollStep<R>, Option<WorkerEnterError>)
+    where
+        H: 'env,
+    {
+        self.demoted
+            .poll_ready_task_or_soft(turn, task, f, is_demoted)
+    }
+
+    #[inline]
+    pub(crate) fn poll_demoted_or_soft<'env, R: 'env>(
+        &self,
+        turn: TokioDemotedTurn<'_, 'env, '_, '_, R, H>,
+        f: impl FnOnce(Notified<H>) -> R + 'env,
+    ) -> (PollStep<R>, Option<WorkerEnterError>) {
+        self.demoted.poll_demoted_or_soft(turn, f)
     }
 
     cfg_preempt_fair! {
+        #[cfg(feature = "rt-multi-thread")]
+        #[inline]
+        pub(crate) fn fair_worker_index<R>(
+            &self,
+            driver: &TokioTurnDriver<'_, '_, '_, R, H>,
+        ) -> Option<usize> {
+            self.demoted.fair_worker_index(driver)
+        }
+
         #[inline]
         pub(crate) fn create_task_group(
             &self,
@@ -454,8 +397,8 @@ impl<H: PreemptHost> PreemptRuntime<H> {
         }
 
         #[inline]
-        pub(crate) fn fast_poll_threshold(&self) -> Duration {
-            self.demoted.fast_poll_threshold()
+        pub(crate) fn fast_poll_threshold(&self) -> Option<Duration> {
+            self.enabled.then(|| self.demoted.fast_poll_threshold())
         }
     }
 }

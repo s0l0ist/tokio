@@ -30,8 +30,6 @@ cfg_rt! {
     cfg_preempt! {
         mod preempt;
         pub(crate) use self::preempt::{is_poll_demoted, mark_poll_demoted, DemotionScope};
-        #[cfg_attr(not(feature = "preempt-fair"), allow(unused_imports))]
-        pub(crate) use self::preempt::replace_poll_hard_suspended;
     }
 
     cfg_preempt_hard! {
@@ -42,12 +40,10 @@ cfg_rt! {
     }
 
     cfg_preempt_fair! {
-        pub(super) use self::preempt::{
-            current_task_group, has_current_task_group, set_current_task_group,
-        };
-        pub(crate) use self::preempt::{
-            replace_poll_unconstrained_pending, set_poll_unconstrained_pending,
-        };
+        pub(super) use self::preempt::{current_task_group, enter_task_poll, exit_task_poll};
+        pub(crate) use self::preempt::{set_poll_unconstrained_pending, FairPollTls};
+        #[cfg(all(test, feature = "preempt-hard"))]
+        pub(crate) use self::preempt::replace_fair_poll_tls;
     }
 }
 
@@ -105,18 +101,7 @@ struct Context {
     preempt: preempt::PreemptTls,
 
     #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-    current_task_group: Cell<Option<*const crate::runtime::preempt::task_group::TaskGroupInner>>,
-
-    /// Set to `true` when the currently polling task was hard-suspended
-    /// (marked via `on_suspend_task_tls`) and later resumed via
-    /// `restore_task_tls` during this poll slice.
-    #[cfg(all(tokio_unstable, feature = "preempt-hard", feature = "preempt-fair", not(loom)))]
-    hard_suspended: Cell<bool>,
-
-    /// Set to `true` when the currently polling task returned `Poll::Pending`
-    /// from `tokio::task::coop::unconstrained` during this poll slice.
-    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-    unconstrained_pending: Cell<bool>,
+    fair: Cell<preempt::FairPollTls>,
 }
 
 tokio_thread_local! {
@@ -168,13 +153,12 @@ tokio_thread_local! {
             preempt: preempt::PreemptTls::new(),
 
             #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-            current_task_group: Cell::new(None),
-
-            #[cfg(all(tokio_unstable, feature = "preempt-hard", feature = "preempt-fair", not(loom)))]
-            hard_suspended: Cell::new(false),
-
-            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-            unconstrained_pending: Cell::new(false),
+            fair: Cell::new(preempt::FairPollTls {
+                task_group: None,
+                #[cfg(feature = "preempt-hard")]
+                hard_suspended: false,
+                unconstrained_pending: false,
+            }),
         }
     }
 }

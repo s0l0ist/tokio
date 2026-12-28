@@ -368,7 +368,11 @@ impl<T: Future, S: Schedule> Core<T, S> {
     ///
     /// `self` must also be pinned. This is handled by storing the task on the
     /// heap.
-    pub(super) fn poll(&self, mut cx: Context<'_>) -> Poll<T::Output> {
+    pub(super) fn poll(
+        &self,
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))] header: &Header,
+        mut cx: Context<'_>,
+    ) -> Poll<T::Output> {
         let res = {
             self.stage.stage.with_mut(|ptr| {
                 // Safety: The caller ensures mutual exclusion to the field.
@@ -380,13 +384,23 @@ impl<T: Future, S: Schedule> Core<T, S> {
                 // Safety: The caller ensures the future is pinned.
                 let future = unsafe { Pin::new_unchecked(future) };
 
-                crate::loom::preempt::tls::run_scoped(
-                    || context::set_current_task_id(Some(self.task_id)),
-                    |prev| {
-                        context::set_current_task_id(prev);
-                    },
-                    || crate::loom::preempt::defer::poll_future(future, &mut cx),
-                )
+                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+                {
+                    super::fair::poll_with_fair_tls(header, &self.scheduler, self.task_id, || {
+                        crate::loom::preempt::defer::poll_future(future, &mut cx)
+                    })
+                }
+
+                #[cfg(not(all(tokio_unstable, feature = "preempt-fair", not(loom))))]
+                {
+                    crate::loom::preempt::tls::run_scoped(
+                        || context::set_current_task_id(Some(self.task_id)),
+                        |prev| {
+                            context::set_current_task_id(prev);
+                        },
+                        || crate::loom::preempt::defer::poll_future(future, &mut cx),
+                    )
+                }
             })
         };
 

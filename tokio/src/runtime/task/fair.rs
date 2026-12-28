@@ -1,30 +1,18 @@
 //! Per-task fair-scheduling metadata (`TaskGroupSlot` + sticky `MlfqScore`)
-//! and poll/spawn lifecycle hooks enabled under `feature = "preempt-fair"`.
+//! and poll-scoped TLS/MLFQ hook enabled under `feature = "preempt-fair"`.
 
 use super::core::Header;
-use super::Schedule;
+use super::{Id, Schedule};
 
 use crate::loom::cell::UnsafeCell;
 use crate::loom::sync::Arc;
-use crate::runtime::context;
+use crate::runtime::context::{self, FairPollTls};
 use crate::runtime::preempt::task_group::{TaskGroupInner, TaskGroupSlot};
 
 use preempt_sched::mlfq::{MlfqConfig, MlfqScore};
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
-
-/// Monotonic flag latched to `true` the first time any [`TaskGroup`] is
-/// created in this process so ungrouped tasks on runtimes without `TaskGroup`s
-/// skip even the TLS check in [`enter_task_group`].
-static HAS_ANY_TASK_GROUP: AtomicBool = AtomicBool::new(false);
-
-#[inline]
-pub(in crate::runtime) fn note_task_group_created() {
-    if !HAS_ANY_TASK_GROUP.load(Ordering::Relaxed) {
-        HAS_ANY_TASK_GROUP.store(true, Ordering::Relaxed);
-    }
-}
 
 /// Fair-scheduling metadata embedded in `task::Header`.
 pub(super) struct HeaderFair {
@@ -59,8 +47,19 @@ impl HeaderFair {
     }
 
     #[inline]
-    pub(super) fn maybe_decay_cpu_score(&self, elapsed: Duration, fast_threshold: Duration) {
-        let _ = self.cpu_score.maybe_decay(elapsed, fast_threshold);
+    fn record_pending(
+        &self,
+        poll_fair: FairPollTls,
+        mlfq_start: Option<Instant>,
+        fast_threshold: Duration,
+    ) {
+        if (!poll_fair.unconstrained_pending && crate::task::coop::was_preempted())
+            || poll_fair.was_hard_suspended()
+        {
+            self.mark_cpu_bound();
+        } else if let Some(start) = mlfq_start {
+            let _ = self.cpu_score.maybe_decay(start.elapsed(), fast_threshold);
+        }
     }
 
     /// Binds a `TaskGroup` to a freshly allocated task header.
@@ -87,145 +86,46 @@ impl HeaderFair {
     }
 }
 
-struct TaskGroupGuard {
-    prev: Option<*const TaskGroupInner>,
-}
-
-impl Drop for TaskGroupGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.prev` was the pointer previously stored in TLS (valid
-        // for any outer frame).
-        unsafe { context::set_current_task_group(self.prev) };
-    }
-}
-
+/// Runs `f` inside a single `run_scoped` TLS swap that installs both
+/// `current_task_id` and `FairPollTls` (`task_group`, `hard_suspended`,
+/// `unconstrained_pending`), then updates sticky MLFQ state if the poll
+/// returned `Poll::Pending`.
 #[inline]
-fn enter_task_group(header: &Header) -> Option<TaskGroupGuard> {
-    let next = header.fair.group().map(Arc::as_ptr);
-    if next.is_none()
-        && (!HAS_ANY_TASK_GROUP.load(Ordering::Relaxed) || !context::has_current_task_group())
-    {
-        return None;
-    }
-    // SAFETY: When `next` is `Some(ptr)`, `header` (and its `TaskGroupSlot`)
-    // stays alive for the entire duration of `poll_future` until the returned
-    // guard drops. When `next` is `None`, this clears any outer task's group
-    // (for example, inside a nested `LocalSet` or `block_on`) and restores it
-    // on drop.
-    let prev = unsafe { context::set_current_task_group(next) };
-    Some(TaskGroupGuard { prev })
-}
+pub(super) fn poll_with_fair_tls<S: Schedule, O>(
+    header: &Header,
+    scheduler: &S,
+    task_id: Id,
+    f: impl FnOnce() -> Poll<O>,
+) -> Poll<O> {
+    let fast_threshold = scheduler.mlfq_fast_poll_threshold();
+    let mlfq_start = if fast_threshold.is_some() && header.fair.is_cpu_bound() {
+        Some(Instant::now())
+    } else {
+        None
+    };
+    let next_group = header.fair.group().map(Arc::as_ptr);
+    let mut poll_fair = FairPollTls::default();
 
-pub(super) struct MlfqStart {
-    preempt_enabled: bool,
-    start: Option<Instant>,
-    hard_suspended: bool,
-    unconstrained_pending: bool,
-}
+    let res = crate::loom::preempt::tls::run_scoped(
+        // SAFETY: `header` (and its `TaskGroupSlot`) stays alive for the
+        // entire `run_scoped` call until the exit closure restores TLS.
+        || unsafe { context::enter_task_poll(Some(task_id), next_group) },
+        |prev| {
+            // SAFETY: `prev` was captured from TLS in `enter_task_poll`.
+            poll_fair = unsafe { context::exit_task_poll(prev) };
+        },
+        f,
+    );
 
-impl MlfqStart {
-    #[inline(always)]
-    fn was_hard_suspended(&self) -> bool {
-        self.hard_suspended
-    }
-}
-
-/// Poll-scoped RAII guard managing `TaskGroup` TLS, hard-suspension tracking,
-/// and sticky MLFQ poll timing. When preemption is not configured on the
-/// scheduler (and no `TaskGroup` has been created), entering and exiting this
-/// guard performs zero TLS lookups.
-pub(super) struct PollGuard {
-    group_guard: Option<TaskGroupGuard>,
-    preempt_enabled: bool,
-    mlfq_start: Option<Instant>,
-    prev_hard_suspended: bool,
-    prev_unconstrained_pending: bool,
-}
-
-impl PollGuard {
-    #[inline]
-    pub(super) fn enter(header: &Header, preempt_enabled: bool) -> Self {
-        if !preempt_enabled {
-            return Self {
-                group_guard: enter_task_group(header),
-                preempt_enabled: false,
-                mlfq_start: None,
-                prev_hard_suspended: false,
-                prev_unconstrained_pending: false,
-            };
-        }
-        let mlfq_start = header.fair.is_cpu_bound().then(Instant::now);
-        let (group_guard, prev_hard_suspended, prev_unconstrained_pending) =
-            crate::loom::preempt::defer::scope(|| {
-                (
-                    enter_task_group(header),
-                    context::replace_poll_hard_suspended(false),
-                    context::replace_poll_unconstrained_pending(false),
-                )
-            });
-        Self {
-            group_guard,
-            preempt_enabled: true,
-            mlfq_start,
-            prev_hard_suspended,
-            prev_unconstrained_pending,
+    if res.is_pending() {
+        if let Some(fast_threshold) = fast_threshold {
+            header
+                .fair
+                .record_pending(poll_fair, mlfq_start, fast_threshold);
         }
     }
 
-    #[inline]
-    pub(super) fn exit_poll(mut self) -> MlfqStart {
-        let preempt_enabled = self.preempt_enabled;
-        let start = self.mlfq_start;
-        self.preempt_enabled = false;
-        let (hard_suspended, unconstrained_pending) = if preempt_enabled {
-            crate::loom::preempt::defer::scope(|| {
-                drop(self.group_guard.take());
-                (
-                    context::replace_poll_hard_suspended(self.prev_hard_suspended),
-                    context::replace_poll_unconstrained_pending(self.prev_unconstrained_pending),
-                )
-            })
-        } else {
-            drop(self.group_guard.take());
-            (false, false)
-        };
-        MlfqStart {
-            preempt_enabled,
-            start,
-            hard_suspended,
-            unconstrained_pending,
-        }
-    }
-}
-
-impl Drop for PollGuard {
-    #[inline]
-    fn drop(&mut self) {
-        if self.preempt_enabled {
-            crate::loom::preempt::defer::scope(|| {
-                drop(self.group_guard.take());
-                context::replace_poll_hard_suspended(self.prev_hard_suspended);
-                context::replace_poll_unconstrained_pending(self.prev_unconstrained_pending);
-            });
-        }
-    }
-}
-
-#[inline]
-pub(super) fn on_pending<S: Schedule>(header: &Header, scheduler: &S, start: MlfqStart) {
-    if !start.preempt_enabled {
-        return;
-    }
-    if (!start.unconstrained_pending && crate::task::coop::was_preempted())
-        || start.was_hard_suspended()
-    {
-        header.fair.mark_cpu_bound();
-    } else if let Some(start) = start.start {
-        let fast_threshold = scheduler.fast_poll_threshold();
-        header
-            .fair
-            .maybe_decay_cpu_score(start.elapsed(), fast_threshold);
-    }
+    res
 }
 
 impl<S> super::Notified<S> {

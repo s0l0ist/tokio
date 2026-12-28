@@ -1,35 +1,80 @@
 use super::super::CONTEXT;
+use crate::runtime::preempt::task_group::TaskGroupInner;
+use crate::runtime::task::Id;
 
-/// Returns `true` if a `TaskGroup` pointer is currently installed in TLS.
-#[inline]
-pub(in crate::runtime) fn has_current_task_group() -> bool {
-    CONTEXT
-        .try_with(|ctx| ctx.current_task_group.get().is_some())
-        .unwrap_or(false)
+/// Poll-scoped fair-scheduling TLS bundled into a single `Cell` on [`Context`]
+/// so task polls swap `current_task_id` and all fair state in one TLS touch.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FairPollTls {
+    pub(crate) task_group: Option<*const TaskGroupInner>,
+    /// Set by `on_suspend_task_tls` when the currently polling task is
+    /// hard-suspended and restored on resume.
+    #[cfg(feature = "preempt-hard")]
+    pub(crate) hard_suspended: bool,
+    /// Set by `tokio::task::coop::unconstrained` when an unconstrained inner
+    /// future returns `Poll::Pending` during this poll slice.
+    pub(crate) unconstrained_pending: bool,
 }
 
-/// Replaces the current task's group pointer in TLS.
+impl FairPollTls {
+    #[inline(always)]
+    pub(crate) fn was_hard_suspended(self) -> bool {
+        #[cfg(feature = "preempt-hard")]
+        {
+            self.hard_suspended
+        }
+        #[cfg(not(feature = "preempt-hard"))]
+        {
+            false
+        }
+    }
+}
+
+/// Installs the task's `Id` and `TaskGroup` pointer in `CONTEXT` (clearing
+/// per-poll MLFQ flags) in a single TLS lookup, returning the previous values
+/// to restore in [`exit_task_poll`].
 ///
 /// # Safety
 ///
-/// Any `Some(ptr)` installed here must remain valid for the entire duration
-/// until the previous value is restored.
+/// Any `Some(ptr)` installed here must remain valid until [`exit_task_poll`]
+/// restores the previous value.
 #[inline]
-pub(in crate::runtime) unsafe fn set_current_task_group(
-    group: Option<*const crate::runtime::preempt::task_group::TaskGroupInner>,
-) -> Option<*const crate::runtime::preempt::task_group::TaskGroupInner> {
+pub(in crate::runtime) unsafe fn enter_task_poll(
+    id: Option<Id>,
+    group: Option<*const TaskGroupInner>,
+) -> (Option<Id>, FairPollTls) {
     CONTEXT
-        .try_with(|ctx| ctx.current_task_group.replace(group))
-        .unwrap_or(None)
+        .try_with(|ctx| {
+            let prev_id = ctx.current_task_id.replace(id);
+            let prev_fair = ctx.fair.replace(FairPollTls {
+                task_group: group,
+                ..FairPollTls::default()
+            });
+            (prev_id, prev_fair)
+        })
+        .unwrap_or_default()
+}
+
+/// Restores the outer `(Id, FairPollTls)` captured by [`enter_task_poll`] in a
+/// single TLS lookup and returns the `FairPollTls` observed during the poll.
+///
+/// # Safety
+///
+/// `prev` must be the exact value returned by the matching [`enter_task_poll`].
+#[inline]
+pub(in crate::runtime) unsafe fn exit_task_poll(prev: (Option<Id>, FairPollTls)) -> FairPollTls {
+    CONTEXT
+        .try_with(|ctx| {
+            ctx.current_task_id.set(prev.0);
+            ctx.fair.replace(prev.1)
+        })
+        .unwrap_or_default()
 }
 
 /// Returns a strong `Arc` to the currently polling task's group, if any.
 #[inline]
-pub(in crate::runtime) fn current_task_group(
-) -> Option<crate::loom::sync::Arc<crate::runtime::preempt::task_group::TaskGroupInner>> {
-    let ptr = CONTEXT
-        .try_with(|ctx| ctx.current_task_group.get())
-        .ok()??;
+pub(in crate::runtime) fn current_task_group() -> Option<crate::loom::sync::Arc<TaskGroupInner>> {
+    let ptr = CONTEXT.try_with(|ctx| ctx.fair.get().task_group).ok()??;
     // SAFETY: `ptr` was installed from `Arc::as_ptr` of a live
     // `TaskGroupSlot` on the currently polling task's `Header`, which
     // outlives this call. Incrementing the strong count before `from_raw`
@@ -38,4 +83,21 @@ pub(in crate::runtime) fn current_task_group(
         crate::loom::sync::Arc::increment_strong_count(ptr);
         Some(crate::loom::sync::Arc::from_raw(ptr))
     }
+}
+
+#[inline]
+pub(crate) fn set_poll_unconstrained_pending(val: bool) {
+    let _ = CONTEXT.try_with(|ctx| {
+        let mut fair = ctx.fair.get();
+        fair.unconstrained_pending = val;
+        ctx.fair.set(fair);
+    });
+}
+
+#[cfg(all(test, feature = "preempt-hard"))]
+#[inline]
+pub(crate) fn replace_fair_poll_tls(val: FairPollTls) -> FairPollTls {
+    CONTEXT
+        .try_with(|ctx| ctx.fair.replace(val))
+        .unwrap_or_default()
 }
