@@ -36,7 +36,8 @@ cfg_rt! {
 
     cfg_preempt_hard! {
         pub(crate) use self::preempt::{
-            has_outer_tls, restore_task_tls, save_and_reset_task_tls, SavedTokioTaskTls,
+            has_outer_tls, on_suspend_task_tls, restore_task_tls, save_and_reset_task_tls,
+            SavedTokioTaskTls,
         };
     }
 
@@ -106,10 +107,16 @@ struct Context {
     #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
     current_task_group: Cell<Option<*const crate::runtime::preempt::task_group::TaskGroupInner>>,
 
-    /// Set to `true` when the currently polling task was hard-suspended and
-    /// later resumed via `restore_task_tls` during this poll slice.
+    /// Set to `true` when the currently polling task was hard-suspended
+    /// (marked via `on_suspend_task_tls`) and later resumed via
+    /// `restore_task_tls` during this poll slice.
     #[cfg(all(tokio_unstable, feature = "preempt-hard", feature = "preempt-fair", not(loom)))]
     hard_suspended: Cell<bool>,
+
+    /// Set to `true` when the currently polling task returned `Poll::Pending`
+    /// from `tokio::task::coop::unconstrained` during this poll slice.
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    unconstrained_pending: Cell<bool>,
 }
 
 tokio_thread_local! {
@@ -165,6 +172,9 @@ tokio_thread_local! {
 
             #[cfg(all(tokio_unstable, feature = "preempt-hard", feature = "preempt-fair", not(loom)))]
             hard_suspended: Cell::new(false),
+
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            unconstrained_pending: Cell::new(false),
         }
     }
 }
@@ -188,14 +198,14 @@ cfg_rt! {
 
     pub(crate) fn thread_id() -> Result<ThreadId, AccessError> {
         CONTEXT.try_with(|ctx| {
-            ctx.thread_id.get().unwrap_or_else(|| {
-                let _defer = crate::loom::preempt::defer::guard();
-                ctx.thread_id.get().unwrap_or_else(|| {
+            match ctx.thread_id.get() {
+                Some(id) => id,
+                None => {
                     let id = ThreadId::next();
                     ctx.thread_id.set(Some(id));
                     id
-                })
-            })
+                }
+            }
         })
     }
 

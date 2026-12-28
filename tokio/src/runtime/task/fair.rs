@@ -145,19 +145,27 @@ pub(super) struct PollGuard {
 impl PollGuard {
     #[inline]
     pub(super) fn enter(header: &Header, preempt_enabled: bool) -> Self {
-        let group_guard = enter_task_group(header);
-        let (mlfq_start, prev_hard_suspended, prev_unconstrained_pending) = if preempt_enabled {
-            (
-                header.fair.is_cpu_bound().then(Instant::now),
-                context::replace_poll_hard_suspended(false),
-                context::replace_poll_unconstrained_pending(false),
-            )
-        } else {
-            (None, false, false)
-        };
+        if !preempt_enabled {
+            return Self {
+                group_guard: enter_task_group(header),
+                preempt_enabled: false,
+                mlfq_start: None,
+                prev_hard_suspended: false,
+                prev_unconstrained_pending: false,
+            };
+        }
+        let mlfq_start = header.fair.is_cpu_bound().then(Instant::now);
+        let (group_guard, prev_hard_suspended, prev_unconstrained_pending) =
+            crate::loom::preempt::defer::scope(|| {
+                (
+                    enter_task_group(header),
+                    context::replace_poll_hard_suspended(false),
+                    context::replace_poll_unconstrained_pending(false),
+                )
+            });
         Self {
             group_guard,
-            preempt_enabled,
+            preempt_enabled: true,
             mlfq_start,
             prev_hard_suspended,
             prev_unconstrained_pending,
@@ -166,18 +174,21 @@ impl PollGuard {
 
     #[inline]
     pub(super) fn exit_poll(mut self) -> MlfqStart {
-        drop(self.group_guard.take());
-        let (hard_suspended, unconstrained_pending) = if self.preempt_enabled {
-            (
-                context::replace_poll_hard_suspended(self.prev_hard_suspended),
-                context::replace_poll_unconstrained_pending(self.prev_unconstrained_pending),
-            )
-        } else {
-            (false, false)
-        };
         let preempt_enabled = self.preempt_enabled;
         let start = self.mlfq_start;
         self.preempt_enabled = false;
+        let (hard_suspended, unconstrained_pending) = if preempt_enabled {
+            crate::loom::preempt::defer::scope(|| {
+                drop(self.group_guard.take());
+                (
+                    context::replace_poll_hard_suspended(self.prev_hard_suspended),
+                    context::replace_poll_unconstrained_pending(self.prev_unconstrained_pending),
+                )
+            })
+        } else {
+            drop(self.group_guard.take());
+            (false, false)
+        };
         MlfqStart {
             preempt_enabled,
             start,
@@ -191,8 +202,11 @@ impl Drop for PollGuard {
     #[inline]
     fn drop(&mut self) {
         if self.preempt_enabled {
-            context::replace_poll_hard_suspended(self.prev_hard_suspended);
-            context::replace_poll_unconstrained_pending(self.prev_unconstrained_pending);
+            crate::loom::preempt::defer::scope(|| {
+                drop(self.group_guard.take());
+                context::replace_poll_hard_suspended(self.prev_hard_suspended);
+                context::replace_poll_unconstrained_pending(self.prev_unconstrained_pending);
+            });
         }
     }
 }

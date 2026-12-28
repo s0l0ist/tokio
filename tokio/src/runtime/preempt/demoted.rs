@@ -5,7 +5,7 @@
 use crate::runtime::metrics::ScheduleLatencyInstant;
 use crate::runtime::task::{LocalNotified, Notified, Schedule};
 
-use preempt::worker::{Mode, PollError};
+use preempt::worker::Mode;
 #[cfg(all(feature = "rt-multi-thread", feature = "preempt-fair"))]
 use preempt_sched::driver::TurnDriver;
 use preempt_sched::driver::{DemotedSource, DemotedTurn, Fifo, PollStep, ReadyTurn};
@@ -20,9 +20,7 @@ pub(crate) trait TokioDemotedSource<S: Schedule>: DemotedSource {
     type TaskGroup;
 
     #[cfg(all(feature = "rt-multi-thread", feature = "preempt-fair"))]
-    fn fair_worker_index<R, M: Mode>(
-        driver: &TurnDriver<'_, '_, '_, R, M, Self>,
-    ) -> Option<usize>
+    fn fair_worker_index<R, M: Mode>(driver: &TurnDriver<'_, '_, '_, R, M, Self>) -> Option<usize>
     where
         Self: Sized;
 
@@ -34,16 +32,15 @@ pub(crate) trait TokioDemotedSource<S: Schedule>: DemotedSource {
 
     fn group_for_task(task: &LocalNotified<S>) -> Option<Self::TaskGroup>;
 
-    fn poll_ready<'env, R, M, F>(
+    fn poll_ready_or_soft<'env, R, M>(
         turn: ReadyTurn<'_, 'env, '_, '_, R, M, Self>,
         group: Option<&Self::TaskGroup>,
-        f: F,
+        f: impl FnOnce() -> R + 'env,
         is_demoted: impl FnOnce(&R, bool) -> bool,
-    ) -> Result<PollStep<R>, PollError<M::Error, F>>
+    ) -> (PollStep<R>, Option<M::Error>)
     where
         R: 'env,
         M: Mode,
-        F: FnOnce() -> R + 'env,
         Self: Sized;
 
     fn poll_demoted_or_soft<'env, R, M>(
@@ -229,18 +226,17 @@ cfg_preempt_fair! {
         }
 
         #[inline]
-        fn poll_ready<'env, R, M, F>(
+        fn poll_ready_or_soft<'env, R, M>(
             turn: ReadyTurn<'_, 'env, '_, '_, R, M, Self>,
             group: Option<&Self::TaskGroup>,
-            f: F,
+            f: impl FnOnce() -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> Result<PollStep<R>, PollError<M::Error, F>>
+        ) -> (PollStep<R>, Option<M::Error>)
         where
             R: 'env,
             M: Mode,
-            F: FnOnce() -> R + 'env,
         {
-            turn.try_poll_group_classified(group, f, is_demoted)
+            turn.poll_group_classified_or_soft(group, f, is_demoted)
         }
 
         #[inline]
@@ -286,18 +282,17 @@ cfg_preempt_fair! {
         }
 
         #[inline]
-        fn poll_ready<'env, R, M, F>(
+        fn poll_ready_or_soft<'env, R, M>(
             turn: ReadyTurn<'_, 'env, '_, '_, R, M, Self>,
             _group: Option<&Self::TaskGroup>,
-            f: F,
+            f: impl FnOnce() -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> Result<PollStep<R>, PollError<M::Error, F>>
+        ) -> (PollStep<R>, Option<M::Error>)
         where
             R: 'env,
             M: Mode,
-            F: FnOnce() -> R + 'env,
         {
-            turn.try_poll_classified(f, is_demoted)
+            turn.poll_classified_or_soft(f, is_demoted)
         }
 
         #[inline]
@@ -413,18 +408,17 @@ cfg_not_preempt_fair! {
         }
 
         #[inline]
-        fn poll_ready<'env, R, M, F>(
+        fn poll_ready_or_soft<'env, R, M>(
             turn: ReadyTurn<'_, 'env, '_, '_, R, M, Self>,
             _group: Option<&Self::TaskGroup>,
-            f: F,
+            f: impl FnOnce() -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> Result<PollStep<R>, PollError<M::Error, F>>
+        ) -> (PollStep<R>, Option<M::Error>)
         where
             R: 'env,
             M: Mode,
-            F: FnOnce() -> R + 'env,
         {
-            turn.try_poll_classified(f, is_demoted)
+            turn.poll_classified_or_soft(f, is_demoted)
         }
 
         #[inline]

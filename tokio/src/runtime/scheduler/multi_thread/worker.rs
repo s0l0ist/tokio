@@ -391,15 +391,19 @@ where
     F: FnOnce() -> R,
 {
     #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-    return preempt::block_in_place_scope(|park| block_in_place_inner(f, || park.park()));
+    let res = preempt::block_in_place_scope(|park| block_in_place_inner(f, || park.park()));
 
     #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
-    block_in_place_inner(f, || {})
+    let res = block_in_place_inner(f, || {});
+
+    match res {
+        Ok(val) => val,
+        Err(panic_message) => panic!("{}", panic_message),
+    }
 }
 
-#[track_caller]
 #[inline(always)]
-fn block_in_place_inner<F, R>(f: F, on_enter: impl FnOnce()) -> R
+fn block_in_place_inner<F, R>(f: F, on_enter: impl FnOnce()) -> Result<R, &'static str>
 where
     F: FnOnce() -> R,
 {
@@ -445,10 +449,7 @@ where
 
     // Move the runtime to another thread, if there is one to move.
     // Do this in a non-generic function that doesn't depend on `F` or `R`.
-    let (had_entered, take_core) = match maybe_move_runtime() {
-        Ok(r) => r,
-        Err(panic_message) => panic!("{}", panic_message),
-    };
+    let (had_entered, take_core) = maybe_move_runtime()?;
 
     if had_entered {
         on_enter();
@@ -460,9 +461,9 @@ where
             budget: coop::stop(),
         };
 
-        crate::runtime::context::exit_runtime(f)
+        Ok(crate::runtime::context::exit_runtime(f))
     } else {
-        f()
+        Ok(f())
     }
 }
 

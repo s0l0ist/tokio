@@ -1,10 +1,10 @@
 //! Isolated preemptive worker loop for `multi_thread` driven by
 //! [`preempt_sched::driver::TurnDriver`].
 
-#[cfg(feature = "preempt-hard")]
-use super::startup::StartupToken;
 use super::super::super::park::HadDriver;
 use super::super::{Context, Core, Handle, Notified, Worker, MAX_LIFO_POLLS_PER_TICK};
+#[cfg(feature = "preempt-hard")]
+use super::startup::StartupToken;
 
 use crate::loom::sync::Arc;
 use crate::runtime::context;
@@ -14,7 +14,7 @@ use crate::runtime::preempt::{
 use crate::runtime::task;
 use crate::task::coop;
 
-use preempt::worker::{Mode, PollError};
+use preempt::worker::Mode;
 use preempt_sched::driver::{DemotedTurn, PollStep, ReadyTurn, ResumeTurn, Turn, TurnDriver};
 
 use std::ops::ControlFlow;
@@ -80,23 +80,23 @@ fn run_task_closure(
         .1
 }
 
-fn try_poll_ready_turn<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>(
+fn poll_ready_turn<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>(
     cx: &'cx Context,
     budget: coop::Budget,
     turn: ReadyTurn<'_, 'cx, 'w, 'slot, coop::Budget, M, D>,
     task: task::LocalNotified<Arc<Handle>>,
     task_schedule_latency: Option<Duration>,
-) -> Result<PollStep<coop::Budget>, PollError<M::Error, impl FnOnce() -> coop::Budget + 'cx>> {
+) -> (PollStep<coop::Budget>, bool) {
     let group = D::group_for_task(&task);
     let scope = context::DemotionScope::enter();
-    let res = D::poll_ready(
+    let (step, fallback_err) = D::poll_ready_or_soft(
         turn,
         group.as_ref(),
         move || run_task_closure(cx, task, budget, task_schedule_latency),
         |_, _| context::is_poll_demoted(),
     );
     let _ = scope.finish();
-    res
+    (step, fallback_err.is_some())
 }
 
 struct RunnerState<'cx> {
@@ -235,7 +235,8 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
 
     #[inline]
     fn sync_suspended_metrics(&self) {
-        self.state.set_suspended_metrics(self.driver.suspended_len());
+        self.state
+            .set_suspended_metrics(self.driver.suspended_len());
     }
 
     fn on_driver_yield(&mut self, core: &Core) {
@@ -258,6 +259,7 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
         if self.state.cx.preempt.take_reclaimed_handoff() {
             self.sync_local_work(&core);
             self.driver.on_untracked_gap();
+            self.driver.resync_suspended_floor();
             self.sync_suspended_metrics();
         }
         if step.signaled() || step.is_suspended() {
@@ -286,28 +288,12 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
 
     fn finish_ready_step(
         &mut self,
-        res: Result<
-            PollStep<coop::Budget>,
-            PollError<M::Error, impl FnOnce() -> coop::Budget + 'cx>,
-        >,
+        step: PollStep<coop::Budget>,
+        fallback: bool,
     ) -> ControlFlow<(), (Box<Core>, Option<bool>)> {
-        let step = match res {
-            Ok(step) => step,
-            Err(err) => {
-                let (_, f) = err.into_parts();
-                self.state.record_soft_fallback();
-                let scope = context::DemotionScope::enter();
-                let (value, signaled) = self.driver.slot().poll_soft(f);
-                let _ = scope.finish();
-                self.driver.on_untracked_gap();
-                PollStep::Completed {
-                    value,
-                    signaled,
-                    wall_elapsed: Duration::ZERO,
-                    accounted_elapsed: Duration::ZERO,
-                }
-            }
-        };
+        if fallback {
+            self.state.record_soft_fallback();
+        }
 
         let Some((core, completed)) = self.finish_poll(step) else {
             return ControlFlow::Break(());
@@ -386,7 +372,7 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
                 return ControlFlow::Continue(core);
             }
 
-            let res = match self.driver.next_turn(true) {
+            let (step, fallback) = match self.driver.next_turn(true) {
                 Turn::Ready(turn) => {
                     lifo_polls += 1;
                     if lifo_polls >= MAX_LIFO_POLLS_PER_TICK {
@@ -402,7 +388,7 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
 
                     *self.state.cx.core.borrow_mut() = Some(core);
 
-                    try_poll_ready_turn(
+                    poll_ready_turn(
                         self.state.cx,
                         self.state.budget,
                         turn,
@@ -422,7 +408,7 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
                 }
             };
 
-            (core, allow_lifo) = self.finish_ready_step(res)?;
+            (core, allow_lifo) = self.finish_ready_step(step, fallback)?;
         }
     }
 
@@ -434,8 +420,8 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
         self.sync_local_work(&core);
         let prev_suspended = self.driver.suspended_len();
 
-        enum Outcome<F, E> {
-            Ready(Result<PollStep<coop::Budget>, PollError<E, F>>),
+        enum Outcome {
+            Ready(PollStep<coop::Budget>, bool),
             Resume(PollStep<coop::Budget>),
             Demoted(PollStep<coop::Budget>, bool),
             Idle(Box<Core>),
@@ -450,13 +436,14 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
                 let task_schedule_latency =
                     prepare_poll_frame(self.state.cx, core, schedule_latency_context, false);
                 self.state.budget = coop::Budget::preempt_initial();
-                Outcome::Ready(try_poll_ready_turn(
+                let (step, fallback) = poll_ready_turn(
                     self.state.cx,
                     self.state.budget,
                     turn,
                     task,
                     task_schedule_latency,
-                ))
+                );
+                Outcome::Ready(step, fallback)
             }
             Turn::Resume(turn) => {
                 core.run_queue.push_back_or_overflow(
@@ -490,8 +477,8 @@ impl<'cx, 'w, 'slot, M: Mode, D: TokioDemotedSource<Arc<Handle>>>
         };
 
         match outcome {
-            Outcome::Ready(res) => {
-                let (core, allow_lifo) = self.finish_ready_step(res)?;
+            Outcome::Ready(step, fallback) => {
+                let (core, allow_lifo) = self.finish_ready_step(step, fallback)?;
                 self.finish_lifo_chain(core, allow_lifo)
             }
             Outcome::Resume(step) => self.finish_resume_step(step),

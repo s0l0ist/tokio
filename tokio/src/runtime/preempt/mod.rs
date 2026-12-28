@@ -85,6 +85,10 @@ cfg_preempt_hard! {
         fn restore(&self, saved: Self::Saved) {
             crate::runtime::context::restore_task_tls(saved);
         }
+
+        fn on_suspend(&self, saved: &mut Self::Saved) {
+            crate::runtime::context::on_suspend_task_tls(saved);
+        }
     }
 
     pub(crate) type TokioTls = ((BudgetTls, ScopeStack), TokioTaskTls);

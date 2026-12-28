@@ -74,6 +74,10 @@ cfg_preempt_hard! {
         task_id: Option<Id>,
         #[cfg(feature = "preempt-fair")]
         task_group: Option<*const crate::runtime::preempt::task_group::TaskGroupInner>,
+        #[cfg(feature = "preempt-fair")]
+        hard_suspended: bool,
+        #[cfg(feature = "preempt-fair")]
+        unconstrained_pending: bool,
         trace: SavedTrace,
     }
 
@@ -96,6 +100,8 @@ cfg_preempt_hard! {
                 current_task_group,
                 #[cfg(feature = "preempt-fair")]
                 hard_suspended,
+                #[cfg(feature = "preempt-fair")]
+                unconstrained_pending,
                 #[cfg(all(
                     feature = "taskdump",
                     target_os = "linux",
@@ -109,14 +115,15 @@ cfg_preempt_hard! {
                 trace: _,
             } = self;
 
-            #[cfg(feature = "preempt-fair")]
-            hard_suspended.set(false);
-
             SavedTokioTaskTls {
                 budget: budget.replace(coop::Budget::unconstrained()),
                 task_id: current_task_id.replace(None),
                 #[cfg(feature = "preempt-fair")]
                 task_group: current_task_group.replace(None),
+                #[cfg(feature = "preempt-fair")]
+                hard_suspended: hard_suspended.replace(false),
+                #[cfg(feature = "preempt-fair")]
+                unconstrained_pending: unconstrained_pending.replace(false),
                 trace: save_trace(self),
             }
         }
@@ -135,6 +142,8 @@ cfg_preempt_hard! {
                 current_task_group,
                 #[cfg(feature = "preempt-fair")]
                 hard_suspended,
+                #[cfg(feature = "preempt-fair")]
+                unconstrained_pending,
                 #[cfg(all(
                     feature = "taskdump",
                     target_os = "linux",
@@ -153,10 +162,8 @@ cfg_preempt_hard! {
             #[cfg(feature = "preempt-fair")]
             {
                 current_task_group.set(saved.task_group);
-                // Any task restored through `restore_task_tls` was
-                // hard-suspended during this poll slice; mark `hard_suspended`
-                // so `PollGuard` observes it on poll exit.
-                hard_suspended.set(true);
+                hard_suspended.set(saved.hard_suspended);
+                unconstrained_pending.set(saved.unconstrained_pending);
             }
             restore_trace(self, saved.trace);
         }
@@ -170,12 +177,27 @@ cfg_preempt_hard! {
                 task_id: None,
                 #[cfg(feature = "preempt-fair")]
                 task_group: None,
+                #[cfg(feature = "preempt-fair")]
+                hard_suspended: false,
+                #[cfg(feature = "preempt-fair")]
+                unconstrained_pending: false,
                 trace: EMPTY_TRACE,
             })
     }
 
     pub(crate) fn restore_task_tls(saved: SavedTokioTaskTls) {
         let _ = CONTEXT.try_with(|ctx| ctx.restore_poll_tls(saved));
+    }
+
+    pub(crate) fn on_suspend_task_tls(saved: &mut SavedTokioTaskTls) {
+        #[cfg(feature = "preempt-fair")]
+        {
+            saved.hard_suspended = true;
+        }
+        #[cfg(not(feature = "preempt-fair"))]
+        {
+            let _ = saved;
+        }
     }
 }
 

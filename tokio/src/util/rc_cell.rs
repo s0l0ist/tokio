@@ -1,18 +1,18 @@
-use crate::loom::preempt::cell::ExclusiveCell;
+use crate::loom::cell::UnsafeCell;
 
 use std::rc::Rc;
 
 /// This is exactly like `Cell<Option<Rc<T>>>`, except that it provides a `get`
 /// method even though `Rc` is not `Copy`.
 pub(crate) struct RcCell<T> {
-    inner: ExclusiveCell<Option<Rc<T>>>,
+    inner: UnsafeCell<Option<Rc<T>>>,
 }
 
 impl<T> RcCell<T> {
     #[cfg(not(all(loom, test)))]
     pub(crate) const fn new() -> Self {
         Self {
-            inner: ExclusiveCell::new(None),
+            inner: UnsafeCell::new(None),
         }
     }
 
@@ -20,7 +20,7 @@ impl<T> RcCell<T> {
     #[cfg(all(loom, test))]
     pub(crate) fn new() -> Self {
         Self {
-            inner: ExclusiveCell::new(None),
+            inner: UnsafeCell::new(None),
         }
     }
 

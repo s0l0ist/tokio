@@ -8,7 +8,8 @@ pub(crate) use self::hard::replace_poll_hard_suspended;
 
 cfg_preempt_hard! {
     pub(crate) use self::hard::{
-        has_outer_tls, restore_task_tls, save_and_reset_task_tls, SavedTokioTaskTls,
+        has_outer_tls, on_suspend_task_tls, restore_task_tls, save_and_reset_task_tls,
+        SavedTokioTaskTls,
     };
 }
 
@@ -23,16 +24,12 @@ cfg_preempt_fair! {
 /// restored across hard-preempted tasks on the same worker).
 pub(super) struct PreemptTls {
     demoted_this_poll: Cell<bool>,
-    #[cfg(feature = "preempt-fair")]
-    unconstrained_pending: Cell<bool>,
 }
 
 impl PreemptTls {
     pub(super) const fn new() -> Self {
         Self {
             demoted_this_poll: Cell::new(false),
-            #[cfg(feature = "preempt-fair")]
-            unconstrained_pending: Cell::new(false),
         }
     }
 
@@ -97,12 +94,12 @@ pub(crate) fn is_poll_demoted() -> bool {
 #[inline]
 pub(crate) fn replace_poll_unconstrained_pending(val: bool) -> bool {
     CONTEXT
-        .try_with(|ctx| ctx.preempt.unconstrained_pending.replace(val))
+        .try_with(|ctx| ctx.unconstrained_pending.replace(val))
         .unwrap_or(false)
 }
 
 #[cfg(feature = "preempt-fair")]
 #[inline]
 pub(crate) fn set_poll_unconstrained_pending(val: bool) {
-    let _ = CONTEXT.try_with(|ctx| ctx.preempt.unconstrained_pending.set(val));
+    let _ = CONTEXT.try_with(|ctx| ctx.unconstrained_pending.set(val));
 }

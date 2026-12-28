@@ -2,11 +2,11 @@
 //! state ([`PreemptRuntime`]).
 
 use super::demoted::{DemotedState, TokioDemotedSource};
+use super::ActivityParkGuard;
 #[cfg(feature = "rt-multi-thread")]
 use super::OwnedActivityParkGuard;
 #[cfg(feature = "preempt-hard")]
 use super::TokioTls;
-use super::ActivityParkGuard;
 use crate::loom::sync::Arc;
 use crate::runtime::task::{Notified, Schedule};
 use crate::runtime::{context, driver, Config, MetricsBatch};
@@ -158,31 +158,12 @@ impl TokioHost {
     }
 }
 
-#[cfg(feature = "preempt-hard")]
-fn run_soft_fallback<R>(
-    host: &Host<HardMode<TokioTls>>,
-    f: impl FnOnce(&mut Worker<'_, SoftMode>) -> R,
-) -> R {
-    let lease = host.registry().register();
-    let active = host.activity().map(preempt::monitor::Activity::active_guard);
-    let result = match SoftMode.run(lease.slot(), f) {
-        Ok(output) => output,
-        Err(never) => match never {},
-    };
-    drop(active);
-    drop(lease);
-    result
-}
-
 /// Callback receiving a monomorphized [`TurnDriver`] inside a worker thread
 /// scope entered via [`PreemptRuntime::run_worker`].
 pub(crate) trait TurnDriverVisitor<'env, R: 'env, H: PreemptHost> {
     type Output;
 
-    fn visit<'w, 'slot, M, D>(
-        self,
-        driver: TurnDriver<'env, 'w, 'slot, R, M, D>,
-    ) -> Self::Output
+    fn visit<'w, 'slot, M, D>(self, driver: TurnDriver<'env, 'w, 'slot, R, M, D>) -> Self::Output
     where
         M: Mode,
         D: TokioDemotedSource<H>;
@@ -354,9 +335,9 @@ impl<H: PreemptHost> PreemptRuntime<H> {
                         let v = visitor
                             .take()
                             .expect("visitor unused when hard worker entry fails");
-                        Some(Ok(run_soft_fallback(host, |worker| {
-                            self.enter_driver(worker, v)
-                        })))
+                        Some(Ok(
+                            host.run_soft_worker(|worker| self.enter_driver(worker, v))
+                        ))
                     }
                     Err(err) => Some(Err(err)),
                 }
@@ -378,12 +359,12 @@ impl<H: PreemptHost> PreemptRuntime<H> {
     ) -> Option<V::Output> {
         let host = self.host.get()?;
         match host {
-            TokioHost::Soft(host) => Some(host.run_soft_worker(|worker| {
-                self.enter_driver(worker, visitor)
-            })),
-            TokioHost::Hard(host) => Some(run_soft_fallback(host, |worker| {
-                self.enter_driver(worker, visitor)
-            })),
+            TokioHost::Soft(host) => {
+                Some(host.run_soft_worker(|worker| self.enter_driver(worker, visitor)))
+            }
+            TokioHost::Hard(host) => {
+                Some(host.run_soft_worker(|worker| self.enter_driver(worker, visitor)))
+            }
         }
     }
 
