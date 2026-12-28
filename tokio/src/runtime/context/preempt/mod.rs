@@ -47,7 +47,7 @@ impl PreemptTls {
 /// demoted queue during this poll slice. Restores any outer poll's state on
 /// exit or unwind (e.g. nested `block_in_place` + `block_on`).
 pub(crate) struct DemotionScope {
-    prev: bool,
+    prev: Option<bool>,
 }
 
 impl DemotionScope {
@@ -56,22 +56,24 @@ impl DemotionScope {
         let prev = CONTEXT
             .try_with(|ctx| ctx.preempt.demoted_this_poll.replace(false))
             .unwrap_or(false);
-        Self { prev }
+        Self { prev: Some(prev) }
     }
 
     #[inline]
-    pub(crate) fn finish(self) -> bool {
+    pub(crate) fn finish(mut self) -> bool {
+        let prev = self.prev.take().unwrap_or(false);
         let demoted = CONTEXT
-            .try_with(|ctx| ctx.preempt.demoted_this_poll.replace(self.prev))
+            .try_with(|ctx| ctx.preempt.demoted_this_poll.replace(prev))
             .unwrap_or(false);
-        std::mem::forget(self);
         demoted
     }
 }
 
 impl Drop for DemotionScope {
     fn drop(&mut self) {
-        let _ = CONTEXT.try_with(|ctx| ctx.preempt.demoted_this_poll.set(self.prev));
+        if let Some(prev) = self.prev.take() {
+            let _ = CONTEXT.try_with(|ctx| ctx.preempt.demoted_this_poll.set(prev));
+        }
     }
 }
 

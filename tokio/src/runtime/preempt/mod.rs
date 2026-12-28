@@ -6,6 +6,11 @@
 //! alongside Tokio's [`PreemptionConfig`]. Everything in this module is gated
 //! behind `--cfg tokio_unstable` and the `preempt` Cargo feature and compiles
 //! to zero overhead when disabled.
+//!
+//! Enabling `feature = "preempt-hard"` requires compiling with the modified
+//! `preempt-std` toolchain and `-Zpreempt-mode=hybrid` (recommended), `async`,
+//! or `sync`; `preempt`'s compile guard rejects stock toolchains and
+//! `-Zpreempt-mode=off`.
 
 pub use config::PreemptionConfig;
 pub use preempt::monitor::{ClockMode, Monitor, PreemptAction, Schedule, WorkerSnapshot};

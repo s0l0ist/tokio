@@ -4,11 +4,11 @@
 //! work-aware guards, and CPU-time vs wall-clock monitors).
 //!
 //! Run all sections:
-//! `RUSTFLAGS="--cfg tokio_unstable" cargo +preempt-std bench -p benches --features preempt-hard --bench rt_preempt_report`
+//! `RUSTFLAGS="--cfg tokio_unstable -Zpreempt-mode=hybrid" cargo +preempt-std bench -p benches --features preempt-hard --bench rt_preempt_report`
 //!
 //! Filter to specific sections by substring (e.g. `overhead`, `hog`, `mpsc`,
 //! `gate`, `timer`, `policy`):
-//! `RUSTFLAGS="--cfg tokio_unstable" cargo +preempt-std bench -p benches --features preempt-hard --bench rt_preempt_report -- gate`
+//! `RUSTFLAGS="--cfg tokio_unstable -Zpreempt-mode=hybrid" cargo +preempt-std bench -p benches --features preempt-hard --bench rt_preempt_report -- gate`
 
 #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
 mod report {

@@ -177,7 +177,7 @@ impl PollGuard {
         };
         let preempt_enabled = self.preempt_enabled;
         let start = self.mlfq_start;
-        std::mem::forget(self);
+        self.preempt_enabled = false;
         MlfqStart {
             preempt_enabled,
             start,

@@ -3,7 +3,7 @@
 //! pure I/O, pure CPU, and mixed I/O + CPU workloads.
 //!
 //! Run with:
-//! `RUSTFLAGS="--cfg tokio_unstable" cargo +preempt-std bench -p benches --features preempt-hard --bench rt_preempt`
+//! `RUSTFLAGS="--cfg tokio_unstable -Zpreempt-mode=hybrid" cargo +preempt-std bench -p benches --features preempt-hard --bench rt_preempt`
 
 #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
 mod bench {

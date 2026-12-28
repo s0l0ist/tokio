@@ -36,4 +36,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(tokio_no_tuning_tests)',
   'cfg(tokio_unstable)',
   'cfg(target_os, values("cygwin"))',
+  'cfg(preempt_compiler)',
+  'cfg(preempt_mode, values("sync", "async", "hybrid"))',
 ] }

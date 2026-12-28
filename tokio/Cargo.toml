@@ -95,7 +95,8 @@ schedule-latency = []
 preempt = ["rt", "dep:preempt", "dep:preempt-sched", "preempt/std", "preempt-sched/cpu-clock"]
 # Unstable feature. Requires `--cfg tokio_unstable` to enable.
 # OS asynchronous (hard) runtime preemption (implies `preempt`).
-# Requires the patched nightly `std` toolchain (`std::sync::preempt`).
+# Compile-guarded by `preempt/hard` to require the modified `preempt-std`
+# toolchain with `-Zpreempt-mode=hybrid` (recommended), `async`, or `sync`.
 preempt-hard = ["preempt", "preempt-sched/hard"]
 # Unstable feature. Opt-in fair scheduling (`TaskGroup` WFQ + sticky MLFQ).
 preempt-fair = ["preempt"]

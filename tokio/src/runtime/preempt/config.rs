@@ -112,6 +112,9 @@ impl PreemptionConfig {
         /// Creates an OS asynchronous (`Hard`) preemption configuration
         /// targeting `slice`.
         ///
+        /// Requires `feature = "preempt-hard"` compiled with `preempt-std` and
+        /// `-Zpreempt-mode=hybrid` (recommended), `async`, or `sync`.
+        ///
         /// # Panics
         ///
         /// Panics if `slice` is [`Duration::ZERO`].

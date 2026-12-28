@@ -1528,7 +1528,15 @@ fn hard_block_in_place_enter_guards_and_local_set_schedule_defer_preemption() {
                 "Handle::enter() acquired in block_in_place must defer hard preemption"
             );
             drop(enter_guard);
-            assert_eq!(defer::depth(), with_enter - 1);
+            // Dropping the guard releases both its runtime `DeferGuard` and
+            // compiler `!PreemptGuardFree` deferral, while `block_in_place`
+            // may retain a `lost_defer` guard until the poll ends if `Core`
+            // was claimed by a replacement worker.
+            let after_enter = defer::depth();
+            assert!(
+                after_enter < with_enter && after_enter <= base + 1,
+                "dropping EnterGuard must release its deferral (base={base}, with={with_enter}, after={after_enter})"
+            );
 
             let local = LocalSet::new();
             let base = defer::depth();
@@ -1539,7 +1547,11 @@ fn hard_block_in_place_enter_guards_and_local_set_schedule_defer_preemption() {
                 "LocalSet::enter() acquired in block_in_place must defer hard preemption"
             );
             drop(local_guard);
-            assert_eq!(defer::depth(), with_local - 1);
+            let after_local = defer::depth();
+            assert!(
+                after_local < with_local && after_local <= base + 1,
+                "dropping LocalEnterGuard must release its deferral (base={base}, with={with_local}, after={after_local})"
+            );
         })
         .await
         .unwrap();

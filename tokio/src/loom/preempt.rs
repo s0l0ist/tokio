@@ -1,10 +1,14 @@
 //! Single abstraction boundary between `preempt` and `std` cells / deferral.
 //!
 //! - **Hard preemption** (`--cfg tokio_unstable` + `feature = "preempt-hard"`,
-//!   non-`loom`): `std::sync` and `core::cell::RefCell` deferral are handled
-//!   transparently by `preempt-std` (`std::sync::preempt`). This module
-//!   provides `cell::ExclusiveCell` and explicit `defer` guards for internal
-//!   `!Sync` / TLS critical sections.
+//!   non-`loom`, compiled with `preempt-std` and `-Zpreempt-mode=hybrid`,
+//!   `async`, or `sync`): the compiler infers deferral automatically for TLS
+//!   roots, lock guards (`!PreemptGuardFree`), atomic synchronization
+//!   protocols, FFI, and inline assembly while keeping task-private
+//!   `Cell`/`RefCell`/`Rc`/`Arc` preemptible. This module provides
+//!   `cell::ExclusiveCell`, explicit `defer` guards for multi-step internal
+//!   critical sections, and `defer::poll_future` (`TaskDeferDomain`) at task
+//!   poll boundaries.
 //! - **Soft-only preemption** (`feature = "preempt"` without `preempt-hard`)
 //!   and non-preempt builds: every deferral guard is a zero-sized type with no
 //!   `Drop` glue.
