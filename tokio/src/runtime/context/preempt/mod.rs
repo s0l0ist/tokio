@@ -32,19 +32,19 @@ impl PreemptTls {
             demoted_this_poll: Cell::new(false),
         }
     }
+}
 
-    #[cfg(feature = "preempt-hard")]
-    #[inline(always)]
-    pub(super) fn is_active(&self) -> bool {
-        preempt::slot::with_current(|slot| slot.is_some())
-    }
+#[cfg(feature = "preempt-hard")]
+#[inline(always)]
+pub(super) fn is_worker_active() -> bool {
+    preempt::slot::with_current(|slot| slot.is_some())
 }
 
 /// RAII scope tracking whether the currently polling task yielded into a
 /// demoted queue during this poll slice. Restores any outer poll's state on
 /// exit or unwind (e.g. nested `block_in_place` + `block_on`).
 pub(crate) struct DemotionScope {
-    prev: Option<bool>,
+    prev: bool,
 }
 
 impl DemotionScope {
@@ -53,24 +53,14 @@ impl DemotionScope {
         let prev = CONTEXT
             .try_with(|ctx| ctx.preempt.demoted_this_poll.replace(false))
             .unwrap_or(false);
-        Self { prev: Some(prev) }
-    }
-
-    #[inline]
-    pub(crate) fn finish(mut self) -> bool {
-        let prev = self.prev.take().unwrap_or(false);
-        let demoted = CONTEXT
-            .try_with(|ctx| ctx.preempt.demoted_this_poll.replace(prev))
-            .unwrap_or(false);
-        demoted
+        Self { prev }
     }
 }
 
 impl Drop for DemotionScope {
+    #[inline]
     fn drop(&mut self) {
-        if let Some(prev) = self.prev.take() {
-            let _ = CONTEXT.try_with(|ctx| ctx.preempt.demoted_this_poll.set(prev));
-        }
+        let _ = CONTEXT.try_with(|ctx| ctx.preempt.demoted_this_poll.set(self.prev));
     }
 }
 

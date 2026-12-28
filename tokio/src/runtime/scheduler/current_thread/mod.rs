@@ -847,7 +847,7 @@ impl Schedule for Arc<Handle> {
             ));
         }
 
-        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
         let task = match preempt::try_schedule_sticky(self, task) {
             Ok(()) => return,
             Err(task) => task,

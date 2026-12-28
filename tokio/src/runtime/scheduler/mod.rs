@@ -174,6 +174,20 @@ cfg_rt! {
         }
 
         #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+        pub(in crate::runtime) fn create_task_group(
+            &self,
+            queue: crate::runtime::preempt::task_group::GroupQueue,
+            config: preempt_sched::wfq::FairConfig,
+        ) -> Arc<crate::runtime::preempt::task_group::TaskGroupInner> {
+            match self {
+                Handle::CurrentThread(h) => h.create_task_group(queue, config),
+
+                #[cfg(feature = "rt-multi-thread")]
+                Handle::MultiThread(h) => h.create_task_group(queue, config),
+            }
+        }
+
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
         #[track_caller]
         pub(crate) fn spawn_in_group<F>(
             &self,
@@ -299,6 +313,12 @@ cfg_rt! {
 
             pub(crate) fn blocking_queue_depth(&self) -> usize {
                 match_flavor!(self, Handle(handle) => handle.blocking_queue_depth())
+            }
+
+            cfg_preempt! {
+                pub(crate) fn demoted_queue_depth(&self) -> usize {
+                    match_flavor!(self, Handle(handle) => handle.demoted_queue_depth())
+                }
             }
         }
     }

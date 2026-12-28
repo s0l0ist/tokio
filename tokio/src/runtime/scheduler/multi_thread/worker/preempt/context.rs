@@ -1,6 +1,6 @@
 use super::super::{Context, Core, Shared};
 
-use crate::runtime::preempt::{LostWorkerGuard, WorkerHandoff};
+use preempt::worker::{LostWorkerGuard, WorkerHandoff};
 
 #[cfg(any(feature = "preempt-fair", feature = "preempt-hard"))]
 use std::cell::Cell;

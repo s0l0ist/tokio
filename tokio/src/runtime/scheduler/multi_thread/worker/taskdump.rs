@@ -9,7 +9,7 @@ use std::time::Duration;
 
 impl Handle {
     pub(super) fn trace_core(&self, mut core: Box<Core>) -> Box<Core> {
-        crate::loom::preempt::slot::exempt(|| {
+        crate::loom::preempt::exempt_and_defer(|| {
             core.is_traced = false;
 
             if core.is_shutdown {
@@ -37,6 +37,7 @@ impl Handle {
             let owned = &self.shared.owned;
             let mut local = self.shared.steal_all();
             let injection = &self.shared.inject;
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
             self.shared
                 .preempt
                 .drain_demoted(|task| injection.push(task));

@@ -42,6 +42,18 @@ enum ModeSpec {
     },
 }
 
+#[cfg(feature = "preempt-hard")]
+impl ModeSpec {
+    fn hard() -> Self {
+        Self::Hard {
+            stack_config: StackConfig::new(),
+            pc_filter: None,
+            #[cfg(unix)]
+            signal: None,
+        }
+    }
+}
+
 /// Runtime task preemption configuration passed to
 /// [`Builder::preemption`](crate::runtime::Builder::preemption).
 ///
@@ -61,6 +73,25 @@ pub struct PreemptionConfig {
 }
 
 impl PreemptionConfig {
+    fn new(mode: ModeSpec, monitor: MonitorSpec, slice: Duration, tick_interval: Duration) -> Self {
+        Self {
+            mode,
+            monitor,
+            slice,
+            tick_interval,
+            clock_mode: ClockMode::Wall,
+            registry: None,
+            demotion_budget: None,
+            suspended_cap: DEFAULT_SUSPENDED_CAP,
+        }
+    }
+
+    fn from_schedule(mode: ModeSpec, schedule: Schedule) -> Self {
+        let slice = schedule.slice();
+        let tick_interval = schedule.default_tick_interval();
+        Self::new(mode, MonitorSpec::Schedule(schedule), slice, tick_interval)
+    }
+
     /// Creates a cooperative (`Soft`) preemption configuration targeting
     /// `slice`.
     ///
@@ -70,17 +101,7 @@ impl PreemptionConfig {
     #[track_caller]
     #[must_use]
     pub fn soft(slice: Duration) -> Self {
-        let schedule = Schedule::soft(slice);
-        Self {
-            mode: ModeSpec::Soft,
-            slice: schedule.slice(),
-            tick_interval: schedule.default_tick_interval(),
-            monitor: MonitorSpec::Schedule(schedule),
-            clock_mode: ClockMode::Wall,
-            registry: None,
-            demotion_budget: None,
-            suspended_cap: DEFAULT_SUSPENDED_CAP,
-        }
+        Self::from_schedule(ModeSpec::Soft, Schedule::soft(slice))
     }
 
     /// Creates an unmonitored cooperative (`Soft`) preemption configuration
@@ -94,16 +115,12 @@ impl PreemptionConfig {
     #[must_use]
     pub fn unmonitored(slice: Duration) -> Self {
         assert!(!slice.is_zero(), "preemption slice must be non-zero");
-        Self {
-            mode: ModeSpec::Soft,
-            monitor: MonitorSpec::Unmonitored,
+        Self::new(
+            ModeSpec::Soft,
+            MonitorSpec::Unmonitored,
             slice,
-            tick_interval: DEFAULT_TICK_INTERVAL,
-            clock_mode: ClockMode::Wall,
-            registry: None,
-            demotion_budget: None,
-            suspended_cap: DEFAULT_SUSPENDED_CAP,
-        }
+            DEFAULT_TICK_INTERVAL,
+        )
     }
 
     cfg_preempt_hard! {
@@ -119,22 +136,7 @@ impl PreemptionConfig {
         #[track_caller]
         #[must_use]
         pub fn hard(slice: Duration) -> Self {
-            let schedule = Schedule::hard(slice);
-            Self {
-                mode: ModeSpec::Hard {
-                    stack_config: StackConfig::new(),
-                    pc_filter: None,
-                    #[cfg(unix)]
-                    signal: None,
-                },
-                slice: schedule.slice(),
-                tick_interval: schedule.default_tick_interval(),
-                monitor: MonitorSpec::Schedule(schedule),
-                clock_mode: ClockMode::Wall,
-                registry: None,
-                demotion_budget: None,
-                suspended_cap: DEFAULT_SUSPENDED_CAP,
-            }
+            Self::from_schedule(ModeSpec::hard(), Schedule::hard(slice))
         }
 
         /// Creates a tiered `Soft` -> `Hard` preemption configuration signaling
@@ -147,22 +149,7 @@ impl PreemptionConfig {
         #[track_caller]
         #[must_use]
         pub fn staged(soft_slice: Duration, hard_slice: Duration) -> Self {
-            let schedule = Schedule::staged(soft_slice, hard_slice);
-            Self {
-                mode: ModeSpec::Hard {
-                    stack_config: StackConfig::new(),
-                    pc_filter: None,
-                    #[cfg(unix)]
-                    signal: None,
-                },
-                slice: schedule.slice(),
-                tick_interval: schedule.default_tick_interval(),
-                monitor: MonitorSpec::Schedule(schedule),
-                clock_mode: ClockMode::Wall,
-                registry: None,
-                demotion_budget: None,
-                suspended_cap: DEFAULT_SUSPENDED_CAP,
-            }
+            Self::from_schedule(ModeSpec::hard(), Schedule::staged(soft_slice, hard_slice))
         }
 
         /// Creates an unmonitored OS asynchronous (`Hard`) preemption
@@ -176,21 +163,12 @@ impl PreemptionConfig {
         #[must_use]
         pub fn unmonitored_hard(slice: Duration) -> Self {
             assert!(!slice.is_zero(), "preemption slice must be non-zero");
-            Self {
-                mode: ModeSpec::Hard {
-                    stack_config: StackConfig::new(),
-                    pc_filter: None,
-                    #[cfg(unix)]
-                    signal: None,
-                },
-                monitor: MonitorSpec::Unmonitored,
+            Self::new(
+                ModeSpec::hard(),
+                MonitorSpec::Unmonitored,
                 slice,
-                tick_interval: DEFAULT_TICK_INTERVAL,
-                clock_mode: ClockMode::Wall,
-                registry: None,
-                demotion_budget: None,
-                suspended_cap: DEFAULT_SUSPENDED_CAP,
-            }
+                DEFAULT_TICK_INTERVAL,
+            )
         }
     }
 

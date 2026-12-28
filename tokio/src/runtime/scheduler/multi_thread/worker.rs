@@ -1457,12 +1457,12 @@ impl Handle {
             }
 
             // Otherwise, use the inject queue.
-            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
             match self.shared.preempt.try_demote_sticky(task) {
                 Ok(()) => self.shared.scheduler_metrics.inc_remote_schedule_count(),
                 Err(task) => self.push_remote_task(task),
             }
-            #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
+            #[cfg(not(all(tokio_unstable, feature = "preempt-fair", not(loom))))]
             self.push_remote_task(task);
             self.notify_parked_remote();
         });

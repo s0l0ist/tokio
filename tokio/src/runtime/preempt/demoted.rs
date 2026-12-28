@@ -2,15 +2,13 @@
 //! `preempt-sched`'s concrete [`TurnDriver`] (`Fair` WFQ with automatic
 //! overflow workers under `feature = "preempt-fair"`, or `Fifo` otherwise).
 
+use super::host::{PreemptHost, PreemptRuntime, WorkerEnterError};
 use super::TokioMode;
 use crate::runtime::metrics::ScheduleLatencyInstant;
 use crate::runtime::task::{LocalNotified, Notified, Schedule};
 
-use preempt::worker::Mode;
 #[cfg(feature = "rt-multi-thread")]
 use preempt::worker::WorkerHandoff;
-#[cfg(feature = "rt-multi-thread")]
-use preempt::Host;
 use preempt_sched::driver::{
     DemotedSource, DemotedTurn, ExternalDemotedTurn, PollStep, ReadyTurn, ResumeTurn, TurnDriver,
 };
@@ -68,7 +66,7 @@ cfg_preempt_fair! {
     }
 
     impl<S: Schedule> DemotedState<S> {
-        pub(crate) fn new(slot_capacity: usize, slice: Duration) -> Self {
+        pub(super) fn new(slot_capacity: usize, slice: Duration) -> Self {
             let scheduler = FairScheduler::new(GroupQueue::new(None), slot_capacity.max(1))
                 .with_default_slack_duration(slice);
             let fast_poll_threshold = MlfqConfig::default().fast_threshold_duration(slice);
@@ -80,43 +78,41 @@ cfg_preempt_fair! {
         }
 
         #[inline]
-        pub(crate) fn create_group(
-            &self,
-            queue: GroupQueue,
-            config: FairConfig,
-        ) -> Arc<TaskGroupInner> {
-            self.scheduler.create_group(queue, config)
-        }
-
-        #[inline]
-        pub(crate) fn register_worker(&self, clock_mode: ClockMode) -> FairWorker<'_, GroupQueue> {
+        pub(super) fn register_worker(&self, clock_mode: ClockMode) -> FairWorker<'_, GroupQueue> {
             self.scheduler.register_worker().with_clock_mode(clock_mode)
         }
+    }
 
+    impl<H: PreemptHost> PreemptRuntime<H> {
         #[inline]
-        pub(crate) fn has_tasks(&self) -> bool {
-            self.scheduler.has_tasks()
+        pub(crate) fn has_demoted(&self) -> bool {
+            self.enabled && self.demoted.scheduler.has_tasks()
         }
 
         #[inline]
-        pub(crate) fn len(&self) -> usize {
-            self.scheduler.len()
+        pub(crate) fn demoted_len(&self) -> usize {
+            self.demoted.scheduler.len()
         }
 
         #[inline]
-        pub(crate) fn push(&self, task: Notified<S>) {
+        pub(crate) fn push_demoted(&self, task: Notified<H>) {
             task.mark_cpu_bound();
             let group = task.group().cloned();
-            self.scheduler
+            self.demoted
+                .scheduler
                 .push(group.as_ref(), ErasedNotified::from_notified(task));
         }
 
         #[inline]
-        pub(crate) fn try_demote_sticky(&self, task: Notified<S>) -> Result<(), Notified<S>> {
+        pub(crate) fn try_demote_sticky(&self, task: Notified<H>) -> Result<(), Notified<H>> {
+            if !self.enabled {
+                return Err(task);
+            }
             if let Some(group) = task.group() {
-                if task.is_cpu_bound() || self.scheduler.is_group_over_budget(group) {
+                if task.is_cpu_bound() || self.demoted.scheduler.is_group_over_budget(group) {
                     let group = group.clone();
-                    self.scheduler
+                    self.demoted
+                        .scheduler
                         .push_group(&group, ErasedNotified::from_notified(task));
                     return Ok(());
                 }
@@ -125,19 +121,20 @@ cfg_preempt_fair! {
             if !task.is_cpu_bound() {
                 return Err(task);
             }
-            self.scheduler
+            self.demoted
+                .scheduler
                 .push_default(ErasedNotified::from_notified(task));
             Ok(())
         }
 
         #[inline]
-        pub(crate) fn close(&self) {
-            self.scheduler.close();
+        pub(crate) fn close_demoted(&self) {
+            self.demoted.scheduler.close();
         }
 
-        pub(crate) fn drain(&self, mut on_item: impl FnMut(Notified<S>)) {
-            self.scheduler.drain(|item| {
-                // SAFETY: Only tasks belonging to scheduler `S` are pushed into
+        pub(crate) fn drain_demoted(&self, mut on_item: impl FnMut(Notified<H>)) {
+            self.demoted.scheduler.drain(|item| {
+                // SAFETY: Only tasks belonging to scheduler `H` are pushed into
                 // this runtime's `FairScheduler`.
                 on_item(unsafe { item.into_notified() });
             });
@@ -147,56 +144,68 @@ cfg_preempt_fair! {
         #[inline]
         pub(crate) fn begin_handoff(
             &self,
-            host: &Host<TokioMode>,
             fair_worker_index: Option<usize>,
-        ) -> WorkerHandoff {
-            self.scheduler.begin_handoff(host, fair_worker_index)
-        }
-
-        #[inline]
-        pub(crate) fn fast_poll_threshold(&self) -> Duration {
-            self.fast_poll_threshold
+        ) -> Option<WorkerHandoff> {
+            if !self.enabled {
+                return None;
+            }
+            let host = self.host.get()?;
+            Some(self.demoted.scheduler.begin_handoff(host, fair_worker_index))
         }
 
         #[cfg(feature = "rt-multi-thread")]
         #[inline]
         pub(crate) fn fair_worker_index<R>(
             &self,
-            driver: &TokioTurnDriver<'_, '_, '_, R, S>,
+            driver: &TokioTurnDriver<'_, '_, '_, R, H>,
         ) -> Option<usize> {
             driver.fair_worker().worker_index()
         }
 
         #[inline]
+        pub(crate) fn create_task_group(
+            &self,
+            queue: GroupQueue,
+            config: FairConfig,
+        ) -> Arc<TaskGroupInner> {
+            self.demoted.scheduler.create_group(queue, config)
+        }
+
+        #[inline]
+        pub(crate) fn fast_poll_threshold(&self) -> Option<Duration> {
+            self.enabled.then_some(self.demoted.fast_poll_threshold)
+        }
+
+        #[inline]
         pub(crate) fn demoted_scheduled_at<R>(
             &self,
-            turn: &TokioDemotedTurn<'_, '_, '_, '_, R, S>,
+            turn: &TokioDemotedTurn<'_, '_, '_, '_, R, H>,
         ) -> ScheduleLatencyInstant {
-            // SAFETY: Only tasks belonging to scheduler `S` are pushed into this
+            // SAFETY: Only tasks belonging to scheduler `H` are pushed into this
             // runtime's `FairScheduler`.
-            unsafe { turn.task().as_notified_ref::<S>() }.get_scheduled_at()
+            unsafe { turn.task().as_notified_ref::<H>() }.get_scheduled_at()
         }
 
         #[inline]
         pub(crate) fn poll_ready_or_soft<'env, R: 'env>(
             &self,
-            turn: TokioReadyTurn<'_, 'env, '_, '_, R, S>,
+            turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
             f: impl FnOnce() -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>) {
+        ) -> (PollStep<R>, Option<WorkerEnterError>) {
             turn.poll_group_classified_or_soft(None, f, is_demoted)
         }
 
         #[inline]
         pub(crate) fn poll_ready_task_or_soft<'env, R: 'env>(
             &self,
-            turn: TokioReadyTurn<'_, 'env, '_, '_, R, S>,
-            task: LocalNotified<S>,
-            f: impl FnOnce(LocalNotified<S>) -> R + 'env,
+            turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
+            task: LocalNotified<H>,
+            f: impl FnOnce(LocalNotified<H>) -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>)
+        ) -> (PollStep<R>, Option<WorkerEnterError>)
         where
-            S: 'env,
+            H: 'env,
         {
             let group = task.group().cloned();
             turn.poll_group_classified_or_soft(group.as_ref(), move || f(task), is_demoted)
@@ -205,11 +214,11 @@ cfg_preempt_fair! {
         #[inline]
         pub(crate) fn poll_demoted_or_soft<'env, R: 'env>(
             &self,
-            turn: TokioDemotedTurn<'_, 'env, '_, '_, R, S>,
-            f: impl FnOnce(Notified<S>) -> R + 'env,
-        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>) {
+            turn: TokioDemotedTurn<'_, 'env, '_, '_, R, H>,
+            f: impl FnOnce(Notified<H>) -> R + 'env,
+        ) -> (PollStep<R>, Option<WorkerEnterError>) {
             turn.poll_or_soft(move |raw| {
-                // SAFETY: Only tasks belonging to scheduler `S` are pushed into
+                // SAFETY: Only tasks belonging to scheduler `H` are pushed into
                 // this runtime's `FairScheduler`.
                 f(unsafe { raw.into_notified() })
             })
@@ -263,58 +272,58 @@ cfg_not_preempt_fair! {
     }
 
     impl<S: Schedule> DemotedState<S> {
-        pub(crate) fn new(_slot_capacity: usize, _slice: Duration) -> Self {
+        pub(super) fn new(_slot_capacity: usize, _slice: Duration) -> Self {
             Self {
                 queue: InjectFairQueue(crate::runtime::scheduler::Inject::new()),
             }
         }
 
         #[inline]
-        pub(crate) fn queue(&self) -> &InjectFairQueue<S> {
+        pub(super) fn queue(&self) -> &InjectFairQueue<S> {
             &self.queue
         }
+    }
 
+    impl<H: PreemptHost> PreemptRuntime<H> {
         #[inline]
-        pub(crate) fn has_tasks(&self) -> bool {
-            !self.queue.is_empty()
-        }
-
-        #[inline]
-        pub(crate) fn len(&self) -> usize {
-            self.queue.len()
+        pub(crate) fn has_demoted(&self) -> bool {
+            self.enabled && !self.demoted.queue.is_empty()
         }
 
         #[inline]
-        pub(crate) fn push(&self, task: Notified<S>) {
-            self.queue.push(task);
-        }
-
-        #[inline(always)]
-        pub(crate) fn try_demote_sticky(&self, task: Notified<S>) -> Result<(), Notified<S>> {
-            Err(task)
+        pub(crate) fn demoted_len(&self) -> usize {
+            self.demoted.queue.len()
         }
 
         #[inline]
-        pub(crate) fn close(&self) {
-            self.queue.close();
+        pub(crate) fn push_demoted(&self, task: Notified<H>) {
+            self.demoted.queue.push(task);
         }
 
-        pub(crate) fn drain(&self, mut on_item: impl FnMut(Notified<S>)) {
-            while let Some(task) = self.queue.pop() {
+        #[inline]
+        pub(crate) fn close_demoted(&self) {
+            self.demoted.queue.close();
+        }
+
+        pub(crate) fn drain_demoted(&self, mut on_item: impl FnMut(Notified<H>)) {
+            while let Some(task) = self.demoted.queue.pop() {
                 on_item(task);
             }
         }
 
         #[cfg(feature = "rt-multi-thread")]
         #[inline]
-        pub(crate) fn begin_handoff(&self, host: &Host<TokioMode>) -> WorkerHandoff {
-            host.begin_handoff()
+        pub(crate) fn begin_handoff(&self) -> Option<WorkerHandoff> {
+            if !self.enabled {
+                return None;
+            }
+            Some(self.host.get()?.begin_handoff())
         }
 
         #[inline]
         pub(crate) fn demoted_scheduled_at<R>(
             &self,
-            turn: &TokioDemotedTurn<'_, '_, '_, '_, R, S>,
+            turn: &TokioDemotedTurn<'_, '_, '_, '_, R, H>,
         ) -> ScheduleLatencyInstant {
             turn.task().get_scheduled_at()
         }
@@ -322,23 +331,23 @@ cfg_not_preempt_fair! {
         #[inline]
         pub(crate) fn poll_ready_or_soft<'env, R: 'env>(
             &self,
-            turn: TokioReadyTurn<'_, 'env, '_, '_, R, S>,
+            turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
             f: impl FnOnce() -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>) {
+        ) -> (PollStep<R>, Option<WorkerEnterError>) {
             turn.poll_classified_or_soft(f, is_demoted)
         }
 
         #[inline]
         pub(crate) fn poll_ready_task_or_soft<'env, R: 'env>(
             &self,
-            turn: TokioReadyTurn<'_, 'env, '_, '_, R, S>,
-            task: LocalNotified<S>,
-            f: impl FnOnce(LocalNotified<S>) -> R + 'env,
+            turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
+            task: LocalNotified<H>,
+            f: impl FnOnce(LocalNotified<H>) -> R + 'env,
             is_demoted: impl FnOnce(&R, bool) -> bool,
-        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>)
+        ) -> (PollStep<R>, Option<WorkerEnterError>)
         where
-            S: 'env,
+            H: 'env,
         {
             turn.poll_classified_or_soft(move || f(task), is_demoted)
         }
@@ -346,9 +355,9 @@ cfg_not_preempt_fair! {
         #[inline]
         pub(crate) fn poll_demoted_or_soft<'env, R: 'env>(
             &self,
-            turn: TokioDemotedTurn<'_, 'env, '_, '_, R, S>,
-            f: impl FnOnce(Notified<S>) -> R + 'env,
-        ) -> (PollStep<R>, Option<<TokioMode as Mode>::Error>) {
+            turn: TokioDemotedTurn<'_, 'env, '_, '_, R, H>,
+            f: impl FnOnce(Notified<H>) -> R + 'env,
+        ) -> (PollStep<R>, Option<WorkerEnterError>) {
             turn.poll_or_soft(f)
         }
     }

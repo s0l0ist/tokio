@@ -41,10 +41,7 @@ enum PollOutput<'fut, F: Future> {
     Task,
 }
 
-enum ExternalDemotedOutcome<'fut, F: Future> {
-    Polled(Box<Core>, PollStep<PollOutput<'fut, F>>, bool),
-    Promoted(Box<Core>),
-}
+type TurnStep<'fut, F> = Option<(PollStep<PollOutput<'fut, F>>, bool)>;
 
 enum RootState<'fut, F> {
     Ready(Pin<&'fut mut F>),
@@ -81,6 +78,17 @@ impl<'fut, F: Future> RootState<'fut, F> {
             *self = Self::Ready(fut);
         }
     }
+}
+
+fn poll_root_future<'fut, F: Future>(
+    mut fut: Pin<&'fut mut F>,
+    waker: &WakerRef<'_>,
+) -> PollOutput<'fut, F> {
+    let mut cx = std::task::Context::from_waker(waker);
+    let res = crate::task::coop::budget(|| {
+        crate::loom::preempt::defer::poll_future(fut.as_mut(), &mut cx)
+    });
+    PollOutput::Root(fut, res)
 }
 
 fn run_spawned_task_closure<'fut, F: Future>(
@@ -148,63 +156,18 @@ where
             .inc_hard_preempt_fallback_count();
     }
 
-    fn finish_root_step(
-        &mut self,
-        core: &mut Core,
-        step: PollStep<PollOutput<'fut, F>>,
-        suspended_len: usize,
-    ) -> Option<F::Output> {
-        self.set_suspended_metric(suspended_len);
-        if step.signaled() || step.is_suspended() {
-            self.poll_driver = true;
-        }
-        record_poll_step_metrics(&step, &mut core.metrics);
-        match step {
-            PollStep::Completed {
-                value: PollOutput::Root(fut, res),
-                signaled,
-                ..
-            } => match res {
-                Ready(v) => Some(v),
-                Pending => {
-                    let demoted = signaled && self.handle().shared.woken.load(Acquire);
-                    self.root = if demoted {
-                        RootState::Demoted(fut)
-                    } else {
-                        RootState::Ready(fut)
-                    };
-                    None
-                }
-            },
-            PollStep::Completed {
-                value: PollOutput::Task,
-                ..
-            } => unreachable!("root poll always returns PollOutput::Root"),
-            PollStep::Suspended { .. } => {
-                self.root = RootState::Suspended;
-                None
-            }
-        }
-    }
-
     fn poll_root_turn<'pw, 'slot>(
         &self,
         core: Box<Core>,
-        mut fut: Pin<&'fut mut F>,
+        fut: Pin<&'fut mut F>,
         turn: TokioReadyTurn<'_, 'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
-    ) -> (Box<Core>, PollStep<PollOutput<'fut, F>>, bool) {
+    ) -> (Box<Core>, TurnStep<'fut, F>) {
         let waker = self.waker;
         let handle = self.handle();
         let (core, (step, fallback)) = self.context.enter(core, || {
             let (step, fallback_err) = handle.shared.preempt.poll_ready_or_soft(
                 turn,
-                move || {
-                    let mut cx = std::task::Context::from_waker(waker);
-                    let res = crate::task::coop::budget(|| {
-                        crate::loom::preempt::defer::poll_future(fut.as_mut(), &mut cx)
-                    });
-                    PollOutput::Root(fut, res)
-                },
+                move || poll_root_future(fut, waker),
                 move |output, signaled| {
                     signaled
                         && matches!(output, PollOutput::Root(_, Pending))
@@ -213,34 +176,28 @@ where
             );
             (step, fallback_err.is_some())
         });
-        (core, step, fallback)
+        (core, Some((step, fallback)))
     }
 
     fn poll_external_demoted_turn<'pw, 'slot>(
         &mut self,
         core: Box<Core>,
         turn: TokioExternalDemotedTurn<'_, 'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
-    ) -> ExternalDemotedOutcome<'fut, F> {
+    ) -> (Box<Core>, TurnStep<'fut, F>) {
         if !self.handle().reset_woken() {
             drop(turn);
             self.root.promote();
-            return ExternalDemotedOutcome::Promoted(core);
+            return (core, None);
         }
 
         self.prefer_spawned = true;
-        let mut fut = self.root.take_for_poll();
+        let fut = self.root.take_for_poll();
         let waker = self.waker;
         let (core, (step, fallback)) = self.context.enter(core, || {
-            let (step, fallback_err) = turn.poll_or_soft(move || {
-                let mut cx = std::task::Context::from_waker(waker);
-                let res = crate::task::coop::budget(|| {
-                    crate::loom::preempt::defer::poll_future(fut.as_mut(), &mut cx)
-                });
-                PollOutput::Root(fut, res)
-            });
+            let (step, fallback_err) = turn.poll_or_soft(move || poll_root_future(fut, waker));
             (step, fallback_err.is_some())
         });
-        ExternalDemotedOutcome::Polled(core, step, fallback)
+        (core, Some((step, fallback)))
     }
 
     fn poll_task_turn<'pw, 'slot>(
@@ -248,7 +205,7 @@ where
         mut core: Box<Core>,
         task: Notified<Arc<Handle>>,
         turn: TokioReadyTurn<'_, 'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
-    ) -> (Box<Core>, PollStep<PollOutput<'fut, F>>, bool) {
+    ) -> (Box<Core>, TurnStep<'fut, F>) {
         let task = self.handle().shared.owned.assert_owner(task);
         let schedule_latency_context = task
             .get_scheduled_at()
@@ -256,25 +213,24 @@ where
         let task_schedule_latency = core.metrics.start_poll(schedule_latency_context);
         let context = self.context;
         let (mut core, (step, fallback)) = context.enter(core, || {
-            let scope = context::DemotionScope::enter();
+            let _scope = context::DemotionScope::enter();
             let (step, fallback_err) = context.handle.shared.preempt.poll_ready_task_or_soft(
                 turn,
                 task,
                 move |task| run_spawned_task_closure(context, task, task_schedule_latency),
                 |_, _| context::is_poll_demoted(),
             );
-            let _ = scope.finish();
             (step, fallback_err.is_some())
         });
         core.metrics.end_poll();
-        (core, step, fallback)
+        (core, Some((step, fallback)))
     }
 
     fn poll_demoted_turn<'pw, 'slot>(
         &self,
         mut core: Box<Core>,
         turn: TokioDemotedTurn<'_, 'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
-    ) -> (Box<Core>, PollStep<PollOutput<'fut, F>>, bool) {
+    ) -> (Box<Core>, TurnStep<'fut, F>) {
         let context = self.context;
         let schedule_latency_context = self
             .handle()
@@ -284,7 +240,7 @@ where
             .prepare(self.handle().shared.schedule_latency_start);
         let task_schedule_latency = core.metrics.start_poll(schedule_latency_context);
         let (mut core, (step, fallback)) = context.enter(core, || {
-            let scope = context::DemotionScope::enter();
+            let _scope = context::DemotionScope::enter();
             let (step, fallback_err) =
                 context
                     .handle
@@ -294,11 +250,10 @@ where
                         let task = context.handle.shared.owned.assert_owner(task);
                         run_spawned_task_closure(context, task, task_schedule_latency)
                     });
-            let _ = scope.finish();
             (step, fallback_err.is_some())
         });
         core.metrics.end_poll();
-        (core, step, fallback)
+        (core, Some((step, fallback)))
     }
 
     fn poll_resume_turn<'pw, 'slot>(
@@ -306,22 +261,20 @@ where
         mut core: Box<Core>,
         turn: TokioResumeTurn<'_, 'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
         remaining_suspended: usize,
-    ) -> (Box<Core>, PollStep<PollOutput<'fut, F>>) {
+    ) -> (Box<Core>, TurnStep<'fut, F>) {
         self.set_suspended_metric(remaining_suspended);
         let track_task_poll = !self.root.is_suspended();
         if track_task_poll {
             let _ = core.metrics.start_poll(None);
         }
         let (mut core, step) = self.context.enter(core, || {
-            let scope = context::DemotionScope::enter();
-            let step = turn.resume();
-            let _ = scope.finish();
-            step
+            let _scope = context::DemotionScope::enter();
+            turn.resume()
         });
         if track_task_poll {
             core.metrics.end_poll();
         }
-        (core, step)
+        (core, Some((step, false)))
     }
 }
 
@@ -416,43 +369,17 @@ where
         core
     }
 
-    fn finish_root_step(
+    fn finish_turn(
         &mut self,
         mut core: Box<Core>,
-        step: PollStep<PollOutput<'fut, F>>,
-        fallback: bool,
+        step: TurnStep<'fut, F>,
     ) -> (Box<Core>, Option<F::Output>) {
-        if fallback {
-            self.state.record_soft_fallback();
-        }
-        let suspended_len = self.driver.suspended_len();
-        let out = self.state.finish_root_step(&mut core, step, suspended_len);
-        self.driver
-            .set_external_demoted(self.state.root.is_demoted());
-        (core, out)
-    }
+        let Some((step, fallback)) = step else {
+            self.driver
+                .set_external_demoted(self.state.root.is_demoted());
+            return (core, None);
+        };
 
-    fn finish_external_demoted(
-        &mut self,
-        outcome: ExternalDemotedOutcome<'fut, F>,
-    ) -> (Box<Core>, Option<F::Output>) {
-        match outcome {
-            ExternalDemotedOutcome::Polled(core, step, fallback) => {
-                self.finish_root_step(core, step, fallback)
-            }
-            ExternalDemotedOutcome::Promoted(core) => {
-                self.driver.set_external_demoted(false);
-                (core, None)
-            }
-        }
-    }
-
-    fn finish_task_step(
-        &mut self,
-        mut core: Box<Core>,
-        step: PollStep<PollOutput<'fut, F>>,
-        fallback: bool,
-    ) -> Box<Core> {
         if fallback {
             self.state.record_soft_fallback();
         }
@@ -461,39 +388,40 @@ where
             self.state.poll_driver = true;
         }
         record_poll_step_metrics(&step, &mut core.metrics);
-        core
-    }
 
-    fn finish_resume_step(
-        &mut self,
-        mut core: Box<Core>,
-        step: PollStep<PollOutput<'fut, F>>,
-    ) -> (Box<Core>, Option<F::Output>) {
-        match step {
+        let out = match step {
             PollStep::Completed {
-                value: PollOutput::Root(fut, res),
+                value: PollOutput::Root(_, Ready(v)),
+                ..
+            } => Some(v),
+            PollStep::Completed {
+                value: PollOutput::Root(fut, Pending),
                 signaled,
-                wall_elapsed,
-                accounted_elapsed,
-            } => self.finish_root_step(
-                core,
-                PollStep::Completed {
-                    value: PollOutput::Root(fut, res),
-                    signaled,
-                    wall_elapsed,
-                    accounted_elapsed,
-                },
-                false,
-            ),
-            other => {
-                self.sync_suspended_metric();
-                if other.signaled() || other.is_suspended() {
-                    self.state.poll_driver = true;
-                }
-                record_poll_step_metrics(&other, &mut core.metrics);
-                (core, None)
+                ..
+            } => {
+                let demoted = signaled && self.handle().shared.woken.load(Acquire);
+                self.state.root = if demoted {
+                    RootState::Demoted(fut)
+                } else {
+                    RootState::Ready(fut)
+                };
+                None
             }
-        }
+            PollStep::Completed {
+                value: PollOutput::Task,
+                ..
+            } => None,
+            PollStep::Suspended { .. } => {
+                if matches!(self.state.root, RootState::InFlight) {
+                    self.state.root = RootState::Suspended;
+                }
+                None
+            }
+        };
+
+        self.driver
+            .set_external_demoted(self.state.root.is_demoted());
+        (core, out)
     }
 
     fn poll_ready_root(&mut self, core: Box<Core>) -> (Box<Core>, Option<F::Output>) {
@@ -501,48 +429,30 @@ where
         let has_preempted = self.has_preempted();
         let prev_suspended = self.driver.suspended_len();
 
-        enum Outcome<'fut, F: Future> {
-            Root(Box<Core>, PollStep<PollOutput<'fut, F>>, bool),
-            Resume(Box<Core>, PollStep<PollOutput<'fut, F>>),
-            Demoted(Box<Core>, PollStep<PollOutput<'fut, F>>, bool),
-            Idle(Box<Core>),
-        }
-
-        let outcome = match self.driver.next_turn(true) {
+        let (core, step) = match self.driver.next_turn(true) {
             Turn::Ready(turn) => {
                 self.state.prefer_spawned = has_preempted;
                 let fut = self.state.root.take_for_poll();
-                let (core, step, fallback) = self.state.poll_root_turn(core, fut, turn);
-                Outcome::Root(core, step, fallback)
+                self.state.poll_root_turn(core, fut, turn)
             }
             Turn::Resume(turn) => {
                 // Re-arm `woken` so the root future is polled once the
                 // preempted turn finishes.
                 self.state.handle().shared.woken.store(true, Release);
-                let (core, step) =
-                    self.state
-                        .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1));
-                Outcome::Resume(core, step)
+                self.state
+                    .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1))
             }
             Turn::Demoted(turn) => {
                 self.state.handle().shared.woken.store(true, Release);
-                let (core, step, fallback) = self.state.poll_demoted_turn(core, turn);
-                Outcome::Demoted(core, step, fallback)
+                self.state.poll_demoted_turn(core, turn)
             }
             Turn::ExternalDemoted(_) => {
                 unreachable!("ready root cannot be externally demoted")
             }
-            Turn::Idle => Outcome::Idle(core),
+            Turn::Idle => (core, None),
         };
 
-        match outcome {
-            Outcome::Root(core, step, fallback) => self.finish_root_step(core, step, fallback),
-            Outcome::Resume(core, step) => self.finish_resume_step(core, step),
-            Outcome::Demoted(core, step, fallback) => {
-                (self.finish_task_step(core, step, fallback), None)
-            }
-            Outcome::Idle(core) => (core, None),
-        }
+        self.finish_turn(core, step)
     }
 
     fn poll_ready_task(
@@ -553,88 +463,48 @@ where
         self.sync_local_work(&core);
         let prev_suspended = self.driver.suspended_len();
 
-        enum Outcome<'fut, F: Future> {
-            Task(Box<Core>, PollStep<PollOutput<'fut, F>>, bool),
-            Resume(Box<Core>, PollStep<PollOutput<'fut, F>>),
-            Demoted(Box<Core>, PollStep<PollOutput<'fut, F>>, bool),
-            ExternalDemoted(ExternalDemotedOutcome<'fut, F>),
-            Idle(Box<Core>),
-        }
-
-        let outcome = match self.driver.next_turn(true) {
+        let (core, step) = match self.driver.next_turn(true) {
             Turn::Ready(turn) => {
                 self.state.prefer_spawned = false;
-                let (core, step, fallback) = self.state.poll_task_turn(core, task, turn);
-                Outcome::Task(core, step, fallback)
+                self.state.poll_task_turn(core, task, turn)
             }
             Turn::Resume(turn) => {
                 core.tasks.push_front(task);
-                let (core, step) =
-                    self.state
-                        .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1));
-                Outcome::Resume(core, step)
+                self.state
+                    .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1))
             }
             Turn::Demoted(turn) => {
                 core.tasks.push_front(task);
-                let (core, step, fallback) = self.state.poll_demoted_turn(core, turn);
-                Outcome::Demoted(core, step, fallback)
+                self.state.poll_demoted_turn(core, turn)
             }
             Turn::ExternalDemoted(turn) => {
                 core.tasks.push_front(task);
-                Outcome::ExternalDemoted(self.state.poll_external_demoted_turn(core, turn))
+                self.state.poll_external_demoted_turn(core, turn)
             }
             Turn::Idle => {
                 core.tasks.push_front(task);
-                Outcome::Idle(core)
+                (core, None)
             }
         };
 
-        match outcome {
-            Outcome::Task(core, step, fallback) | Outcome::Demoted(core, step, fallback) => {
-                (self.finish_task_step(core, step, fallback), None)
-            }
-            Outcome::Resume(core, step) => self.finish_resume_step(core, step),
-            Outcome::ExternalDemoted(res) => self.finish_external_demoted(res),
-            Outcome::Idle(core) => (core, None),
-        }
+        self.finish_turn(core, step)
     }
 
     fn run_next_preempted(&mut self, core: Box<Core>) -> (Box<Core>, Option<F::Output>) {
         self.sync_local_work(&core);
         let prev_suspended = self.driver.suspended_len();
 
-        enum Outcome<'fut, F: Future> {
-            Resume(Box<Core>, PollStep<PollOutput<'fut, F>>),
-            Demoted(Box<Core>, PollStep<PollOutput<'fut, F>>, bool),
-            ExternalDemoted(ExternalDemotedOutcome<'fut, F>),
-            None(Box<Core>),
-        }
-
-        let outcome = match self.driver.next_turn(false) {
+        let (core, step) = match self.driver.next_turn(false) {
             Turn::Resume(turn) => {
-                let (core, step) =
-                    self.state
-                        .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1));
-                Outcome::Resume(core, step)
+                self.state
+                    .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1))
             }
-            Turn::Demoted(turn) => {
-                let (core, step, fallback) = self.state.poll_demoted_turn(core, turn);
-                Outcome::Demoted(core, step, fallback)
-            }
-            Turn::ExternalDemoted(turn) => {
-                Outcome::ExternalDemoted(self.state.poll_external_demoted_turn(core, turn))
-            }
-            Turn::Ready(_) | Turn::Idle => Outcome::None(core),
+            Turn::Demoted(turn) => self.state.poll_demoted_turn(core, turn),
+            Turn::ExternalDemoted(turn) => self.state.poll_external_demoted_turn(core, turn),
+            Turn::Ready(_) | Turn::Idle => (core, None),
         };
 
-        match outcome {
-            Outcome::Resume(core, step) => self.finish_resume_step(core, step),
-            Outcome::Demoted(core, step, fallback) => {
-                (self.finish_task_step(core, step, fallback), None)
-            }
-            Outcome::ExternalDemoted(res) => self.finish_external_demoted(res),
-            Outcome::None(core) => (core, None),
-        }
+        self.finish_turn(core, step)
     }
 
     fn run(mut self, mut core: Box<Core>) -> (Box<Core>, Option<F::Output>) {

@@ -1,11 +1,11 @@
 //! Unstable runtime preemption configuration and scheduler integration.
 //!
-//! Re-exports `preempt` and `preempt-sched`'s two-crate API
-//! ([`Host`], [`HostBuilder`], [`monitor`], [`slot`], [`budget`], [`cpu_clock`],
-//! [`protocol`], [`tls`], [`worker`], [`DemotionBudget`], [`SuspendedQueue`])
-//! alongside Tokio's [`PreemptionConfig`]. Everything in this module is gated
-//! behind `--cfg tokio_unstable` and the `preempt` Cargo feature and compiles
-//! to zero overhead when disabled.
+//! Exposes Tokio's [`PreemptionConfig`] alongside the user-facing types from
+//! `preempt` and `preempt-sched` ([`ClockMode`], [`Schedule`], [`Monitor`],
+//! [`WorkerSnapshot`], [`PreemptAction`], [`slot`], [`SlotRegistry`],
+//! [`DemotionBudget`], and hard-mode `defer`, `StackConfig`, `PcFilter`).
+//! Everything in this module is gated behind `--cfg tokio_unstable` and the
+//! `preempt` Cargo feature and compiles to zero overhead when disabled.
 //!
 //! Enabling `feature = "preempt-hard"` requires compiling with the modified
 //! `preempt-std` toolchain and `-Zpreempt-mode=hybrid` (recommended), `async`,
@@ -15,27 +15,19 @@
 pub use config::PreemptionConfig;
 pub use preempt::monitor::{ClockMode, Monitor, PreemptAction, Schedule, WorkerSnapshot};
 pub use preempt::slot::{
-    checkpoint, exempt, is_requested, poll_proceed, set_local_work, should_yield, Slot,
-    SlotRegistry,
+    self, checkpoint, exempt, is_requested, poll_proceed, should_yield, Slot, SlotRegistry,
 };
-pub use preempt::worker::{AnyMode, LostWorkerGuard, Mode, SoftMode, WorkerHandoff};
 cfg_preempt_hard! {
     pub use preempt::defer;
     #[cfg(unix)]
     #[cfg_attr(docsrs, doc(cfg(unix)))]
     pub use preempt::worker::PreemptSignal;
-    pub use preempt::worker::{CodeAddr, CodeRange, HardError, HardMode, PcFilter, StackConfig, StackSize};
+    pub use preempt::worker::{CodeAddr, CodeRange, PcFilter, StackConfig, StackSize};
 }
-pub use preempt::{
-    budget, cpu_clock, monitor, protocol, slot, tls, worker, Host, HostBuilder, HostError,
-};
-pub use preempt_sched::pacer::{
-    DemotionBudget, SuspendedQueue, TurnDecision, DEFAULT_SUSPENDED_CAP,
-};
+pub use preempt_sched::pacer::{DemotionBudget, DEFAULT_SUSPENDED_CAP};
 
 pub(crate) mod config;
 pub(crate) mod demoted;
-mod handle;
 pub(crate) mod host;
 cfg_preempt_fair! {
     pub(crate) mod task_group;
@@ -46,11 +38,10 @@ mod tests;
 pub(crate) use demoted::{
     TokioDemotedTurn, TokioExternalDemotedTurn, TokioReadyTurn, TokioResumeTurn, TokioTurnDriver,
 };
-#[cfg(feature = "rt-multi-thread")]
-pub(crate) use host::PreemptSliceMetrics;
 pub(crate) use host::{
     is_io_or_time_enabled, record_poll_step_metrics, PreemptHost, PreemptRuntime,
 };
+use preempt::worker::AnyMode;
 
 impl crate::runtime::Builder {
     /// Configures runtime task preemption using [`PreemptionConfig`].

@@ -3,10 +3,6 @@ use crate::runtime::{Config, MetricsBatch, WorkerMetrics};
 
 use std::time::{Duration, Instant};
 
-cfg_preempt! {
-    mod preempt;
-}
-
 /// Per-worker statistics. This is used for both tuning the scheduler and
 /// reporting runtime-level metrics/stats.
 pub(crate) struct Stats {
@@ -151,5 +147,12 @@ impl Stats {
 
     pub(crate) fn incr_overflow_count(&mut self) {
         self.batch.incr_overflow_count();
+    }
+
+    cfg_preempt! {
+        #[inline]
+        pub(super) fn metrics_batch_mut(&mut self) -> &mut MetricsBatch {
+            &mut self.batch
+        }
     }
 }

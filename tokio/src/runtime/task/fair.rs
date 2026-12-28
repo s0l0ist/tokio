@@ -53,7 +53,7 @@ impl HeaderFair {
         mlfq_start: Option<Instant>,
         fast_threshold: Duration,
     ) {
-        if (!poll_fair.unconstrained_pending && crate::task::coop::was_preempted())
+        if (!poll_fair.unconstrained_pending && crate::task::coop::should_preempt())
             || poll_fair.was_hard_suspended()
         {
             self.mark_cpu_bound();

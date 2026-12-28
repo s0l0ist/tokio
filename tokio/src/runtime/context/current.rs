@@ -62,7 +62,7 @@ impl Context {
         defer_if_active: bool,
     ) -> SetCurrentGuard {
         #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
-        let should_defer = defer_if_active && self.preempt.is_active();
+        let should_defer = defer_if_active && super::preempt::is_worker_active();
         #[cfg(not(all(tokio_unstable, feature = "preempt-hard", not(loom))))]
         let should_defer = defer_if_active;
         let defer = defer::optional_guard(should_defer);

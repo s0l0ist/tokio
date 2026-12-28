@@ -1,17 +1,14 @@
 //! Runtime-level preemption host port ([`PreemptHost`]) and shared runtime
 //! state ([`PreemptRuntime`]).
 
-use super::demoted::{DemotedState, TokioDemotedTurn, TokioReadyTurn, TokioTurnDriver};
+use super::demoted::{DemotedState, TokioTurnDriver};
 use super::{ActivityParkGuard, TokioMode};
 use crate::loom::sync::Arc;
-use crate::runtime::metrics::ScheduleLatencyInstant;
-use crate::runtime::task::{LocalNotified, Notified, Schedule};
+use crate::runtime::task::{Notified, Schedule};
 use crate::runtime::{context, driver, Config, MetricsBatch};
 use crate::task::coop;
 
 use preempt::monitor::{ClockMode, DEFAULT_TICK_INTERVAL};
-#[cfg(feature = "rt-multi-thread")]
-use preempt::worker::WorkerHandoff;
 use preempt::worker::{Mode, Worker};
 use preempt::Host;
 use preempt_sched::driver::{PollStep, TurnDriver};
@@ -24,34 +21,10 @@ use std::time::Duration;
 
 pub(crate) type WorkerEnterError = <TokioMode as Mode>::Error;
 
-/// Worker-local preemption counters updated after each poll or resume slice.
-pub(crate) trait PreemptSliceMetrics {
-    fn inc_soft_preempt_count(&mut self);
-
-    #[cfg(feature = "preempt-hard")]
-    fn inc_hard_preempt_count(&mut self);
-}
-
-impl PreemptSliceMetrics for MetricsBatch {
-    #[inline]
-    fn inc_soft_preempt_count(&mut self) {
-        MetricsBatch::inc_soft_preempt_count(self);
-    }
-
-    #[cfg(feature = "preempt-hard")]
-    #[inline]
-    fn inc_hard_preempt_count(&mut self) {
-        MetricsBatch::inc_hard_preempt_count(self);
-    }
-}
-
 /// Records soft/hard preemption metrics for one completed or suspended
 /// [`PollStep`].
 #[inline]
-pub(crate) fn record_poll_step_metrics<R>(
-    step: &PollStep<R>,
-    metrics: &mut impl PreemptSliceMetrics,
-) {
+pub(crate) fn record_poll_step_metrics<R>(step: &PollStep<R>, metrics: &mut MetricsBatch) {
     match step {
         PollStep::Completed { signaled: true, .. } => metrics.inc_soft_preempt_count(),
         PollStep::Completed {
@@ -99,12 +72,12 @@ pub(crate) trait PreemptHost: Schedule + Sized {
 /// Unified scheduler-level preemption core shared by `current_thread` and
 /// `multi_thread`, pairing [`Host<TokioMode>`] with [`DemotedState`].
 pub(crate) struct PreemptRuntime<H: PreemptHost> {
-    enabled: bool,
-    host: OnceLock<Host<TokioMode>>,
+    pub(super) enabled: bool,
+    pub(super) host: OnceLock<Host<TokioMode>>,
     slice: Duration,
     demotion_budget: DemotionBudget,
     suspended_cap: NonZeroUsize,
-    demoted: DemotedState<H>,
+    pub(super) demoted: DemotedState<H>,
 }
 
 impl<H: PreemptHost> PreemptRuntime<H> {
@@ -164,7 +137,7 @@ impl<H: PreemptHost> PreemptRuntime<H> {
 
     #[inline]
     pub(crate) fn slice(&self) -> Duration {
-        self.host.get().map_or(self.slice, Host::slice)
+        self.slice
     }
 
     #[inline]
@@ -178,26 +151,6 @@ impl<H: PreemptHost> PreemptRuntime<H> {
             return None;
         }
         self.host.get().and_then(Host::park_guard)
-    }
-
-    #[cfg(feature = "rt-multi-thread")]
-    #[inline]
-    pub(crate) fn begin_handoff(
-        &self,
-        #[cfg(feature = "preempt-fair")] fair_worker_index: Option<usize>,
-    ) -> Option<WorkerHandoff> {
-        if !self.enabled {
-            return None;
-        }
-        let host = self.host.get()?;
-        #[cfg(feature = "preempt-fair")]
-        {
-            Some(self.demoted.begin_handoff(host, fair_worker_index))
-        }
-        #[cfg(not(feature = "preempt-fair"))]
-        {
-            Some(self.demoted.begin_handoff(host))
-        }
     }
 
     fn enter_driver<'env, R: 'env, O>(
@@ -266,29 +219,6 @@ impl<H: PreemptHost> PreemptRuntime<H> {
         Some(host.run_worker_soft(|worker| self.enter_driver(worker, f)))
     }
 
-    #[inline]
-    pub(crate) fn has_demoted(&self) -> bool {
-        self.enabled && self.demoted.has_tasks()
-    }
-
-    #[inline]
-    pub(crate) fn demoted_len(&self) -> usize {
-        self.demoted.len()
-    }
-
-    #[inline]
-    pub(crate) fn push_demoted(&self, task: Notified<H>) {
-        self.demoted.push(task);
-    }
-
-    #[inline]
-    pub(crate) fn try_demote_sticky(&self, task: Notified<H>) -> Result<(), Notified<H>> {
-        if !self.is_enabled() {
-            return Err(task);
-        }
-        self.demoted.try_demote_sticky(task)
-    }
-
     /// Demotes a `yield_now()` task when soft preemption is active on this
     /// poll, running `on_demote` before pushing into the demoted queue.
     #[inline]
@@ -297,7 +227,7 @@ impl<H: PreemptHost> PreemptRuntime<H> {
         task: Notified<H>,
         on_demote: impl FnOnce(&Notified<H>),
     ) -> Result<(), Notified<H>> {
-        if self.is_enabled() && coop::was_preempted() {
+        if self.enabled && coop::should_preempt() {
             on_demote(&task);
             context::mark_poll_demoted();
             self.push_demoted(task);
@@ -323,82 +253,13 @@ impl<H: PreemptHost> PreemptRuntime<H> {
             task
         };
 
-        self.try_demote_sticky(task)
-    }
-
-    #[inline]
-    pub(crate) fn close_demoted(&self) {
-        self.demoted.close();
-    }
-
-    pub(crate) fn drain_demoted(&self, on_item: impl FnMut(Notified<H>)) {
-        self.demoted.drain(on_item);
-    }
-
-    #[inline]
-    pub(crate) fn demoted_scheduled_at<R>(
-        &self,
-        turn: &TokioDemotedTurn<'_, '_, '_, '_, R, H>,
-    ) -> ScheduleLatencyInstant {
-        self.demoted.demoted_scheduled_at(turn)
-    }
-
-    #[inline]
-    pub(crate) fn poll_ready_or_soft<'env, R: 'env>(
-        &self,
-        turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
-        f: impl FnOnce() -> R + 'env,
-        is_demoted: impl FnOnce(&R, bool) -> bool,
-    ) -> (PollStep<R>, Option<WorkerEnterError>) {
-        self.demoted.poll_ready_or_soft(turn, f, is_demoted)
-    }
-
-    #[inline]
-    pub(crate) fn poll_ready_task_or_soft<'env, R: 'env>(
-        &self,
-        turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
-        task: LocalNotified<H>,
-        f: impl FnOnce(LocalNotified<H>) -> R + 'env,
-        is_demoted: impl FnOnce(&R, bool) -> bool,
-    ) -> (PollStep<R>, Option<WorkerEnterError>)
-    where
-        H: 'env,
-    {
-        self.demoted
-            .poll_ready_task_or_soft(turn, task, f, is_demoted)
-    }
-
-    #[inline]
-    pub(crate) fn poll_demoted_or_soft<'env, R: 'env>(
-        &self,
-        turn: TokioDemotedTurn<'_, 'env, '_, '_, R, H>,
-        f: impl FnOnce(Notified<H>) -> R + 'env,
-    ) -> (PollStep<R>, Option<WorkerEnterError>) {
-        self.demoted.poll_demoted_or_soft(turn, f)
-    }
-
-    cfg_preempt_fair! {
-        #[cfg(feature = "rt-multi-thread")]
-        #[inline]
-        pub(crate) fn fair_worker_index<R>(
-            &self,
-            driver: &TokioTurnDriver<'_, '_, '_, R, H>,
-        ) -> Option<usize> {
-            self.demoted.fair_worker_index(driver)
+        #[cfg(feature = "preempt-fair")]
+        {
+            self.try_demote_sticky(task)
         }
-
-        #[inline]
-        pub(crate) fn create_task_group(
-            &self,
-            queue: super::task_group::GroupQueue,
-            config: preempt_sched::wfq::FairConfig,
-        ) -> Arc<super::task_group::TaskGroupInner> {
-            self.demoted.create_group(queue, config)
-        }
-
-        #[inline]
-        pub(crate) fn fast_poll_threshold(&self) -> Option<Duration> {
-            self.enabled.then(|| self.demoted.fast_poll_threshold())
+        #[cfg(not(feature = "preempt-fair"))]
+        {
+            Err(task)
         }
     }
 }

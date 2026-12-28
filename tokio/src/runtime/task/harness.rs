@@ -561,27 +561,21 @@ fn poll_future<T: Future, S: Schedule>(
     let output = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         struct Guard<'a, T: Future, S: Schedule> {
             core: &'a Core<T, S>,
-            disarmed: bool,
         }
         impl<'a, T: Future, S: Schedule> Drop for Guard<'a, T, S> {
             fn drop(&mut self) {
-                if !self.disarmed {
-                    // If the future panics on poll, we drop it inside the panic
-                    // guard.
-                    self.core.drop_future_or_output();
-                }
+                // If the future panics on poll, we drop it inside the panic
+                // guard.
+                self.core.drop_future_or_output();
             }
         }
-        let mut guard = Guard {
-            core,
-            disarmed: false,
-        };
+        let guard = Guard { core };
         let res = guard.core.poll(
             #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
             header,
             cx,
         );
-        guard.disarmed = true;
+        mem::forget(guard);
         res
     }));
 

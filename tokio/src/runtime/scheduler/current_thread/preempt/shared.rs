@@ -20,27 +20,29 @@ pub(in super::super) fn yield_now(handle: &Arc<Handle>, task: Notified) {
     }
 }
 
-#[inline]
-pub(in super::super) fn try_schedule_sticky(
-    handle: &Arc<Handle>,
-    task: Notified,
-) -> Result<(), Notified> {
-    use crate::runtime::scheduler::Context::CurrentThread;
+cfg_preempt_fair! {
+    #[inline]
+    pub(in super::super) fn try_schedule_sticky(
+        handle: &Arc<Handle>,
+        task: Notified,
+    ) -> Result<(), Notified> {
+        use crate::runtime::scheduler::Context::CurrentThread;
 
-    handle.shared.preempt.try_demote_sticky(task)?;
-    crate::runtime::context::with_scheduler(|maybe_cx| match maybe_cx {
-        Some(CurrentThread(cx)) if Arc::ptr_eq(handle, &cx.handle) => {
-            if let Some(core) = cx.core.borrow_mut().as_mut() {
-                core.metrics.inc_local_schedule_count();
+        handle.shared.preempt.try_demote_sticky(task)?;
+        crate::runtime::context::with_scheduler(|maybe_cx| match maybe_cx {
+            Some(CurrentThread(cx)) if Arc::ptr_eq(handle, &cx.handle) => {
+                if let Some(core) = cx.core.borrow_mut().as_mut() {
+                    core.metrics.inc_local_schedule_count();
+                }
+                handle.driver.unpark_self();
             }
-            handle.driver.unpark_self();
-        }
-        _ => {
-            handle.shared.scheduler_metrics.inc_remote_schedule_count();
-            handle.unpark();
-        }
-    });
-    Ok(())
+            _ => {
+                handle.shared.scheduler_metrics.inc_remote_schedule_count();
+                handle.unpark();
+            }
+        });
+        Ok(())
+    }
 }
 
 impl Handle {

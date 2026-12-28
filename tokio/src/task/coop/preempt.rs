@@ -1,4 +1,6 @@
-use super::{poll_proceed_budget, Budget, RestoreOnPending};
+#[cfg(feature = "rt-multi-thread")]
+use super::Budget;
+use super::{poll_proceed_budget, RestoreOnPending};
 use crate::runtime::context;
 
 use std::cell::Cell;
@@ -41,13 +43,6 @@ pub(crate) fn should_preempt() -> bool {
         return false;
     };
     !budget.is_unconstrained() && preempt::slot::should_yield()
-}
-
-/// Read-only check returning `true` when soft preemption is currently active on
-/// this poll.
-#[inline(always)]
-pub(crate) fn was_preempted() -> bool {
-    should_preempt()
 }
 
 #[cfg(feature = "rt-multi-thread")]

@@ -93,7 +93,7 @@ use crate::runtime::context;
 
 cfg_preempt! {
     mod preempt;
-    pub(crate) use self::preempt::{should_preempt, was_preempted};
+    pub(crate) use self::preempt::should_preempt;
 }
 
 /// Opaque type tracking the amount of "work" a task may still do before
