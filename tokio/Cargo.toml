@@ -92,13 +92,13 @@ schedule-latency = []
 # Unstable feature. Requires `--cfg tokio_unstable` to enable.
 # Cooperative (soft) runtime preemption (implies `rt`).
 # If enabled, the MSRV follows `preempt`'s (currently Rust 1.100).
-preempt = ["rt", "dep:preempt", "dep:preempt-sched", "preempt-sched/runtime"]
+preempt = ["rt", "dep:preempt", "dep:preempt-sched", "preempt/std", "preempt-sched/cpu-clock"]
 # Unstable feature. Requires `--cfg tokio_unstable` to enable.
 # OS asynchronous (hard) runtime preemption (implies `preempt`).
 # Requires the patched nightly `std` toolchain (`std::sync::preempt`).
 preempt-hard = ["preempt", "preempt-sched/hard"]
 # Unstable feature. Opt-in fair scheduling (`TaskGroup` WFQ + sticky MLFQ).
-preempt-fair = ["preempt", "preempt-sched/fair"]
+preempt-fair = ["preempt"]
 
 [dependencies]
 tokio-macros = { version = "~2.7.0", optional = true }
@@ -213,7 +213,6 @@ allowed_external_types = [
   "tokio_macros::*",
   "libc::*::mode_t",
   "preempt::*",
-  "preempt_core::*",
   "preempt_sched::*",
 ]
 

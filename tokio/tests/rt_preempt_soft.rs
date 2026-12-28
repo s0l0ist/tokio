@@ -18,15 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::runtime::preempt::{
-    clock::WallClock,
-    exempt, exempt_guard,
-    gate::Gate,
-    meter::{Meter, SumMeter},
-    monitor::{deliver, deliver_fn, once, Monitor, Stage},
-    policy::{Action, Controller, Policy, Threshold},
-    protocol::{Signal, Soft},
-    CurrentSlot, DemotionContext, PreemptContext, PreemptionConfig, ReadyPollSample, SlotRegistry,
-    WorkerSample,
+    checkpoint, exempt, is_requested, slot, ClockMode, DemotionBudget, Monitor, PreemptAction,
+    PreemptionConfig, Schedule, SlotRegistry, WorkerSnapshot,
 };
 use tokio::runtime::{Builder, LocalOptions};
 use tokio::sync::mpsc;
@@ -42,17 +35,20 @@ fn spin_for(dur: Duration) {
 }
 
 fn soft_cfg(quantum_ms: u64) -> PreemptionConfig {
-    PreemptionConfig::new(Soft)
-        .with_monitor(
-            WallClock,
-            SumMeter::<Duration>::new(),
-            once(
-                Threshold::fixed(Duration::from_millis(quantum_ms), Action::Yield)
-                    .when(PreemptContext::has_pending_work),
-                deliver(Soft),
-            ),
-        )
+    PreemptionConfig::soft(Duration::from_millis(quantum_ms))
         .tick_interval(Duration::from_millis(1))
+}
+
+fn tight_demotion_budget() -> DemotionBudget {
+    DemotionBudget::for_slice(Duration::from_millis(1))
+        .with_min_budget(Duration::ZERO)
+        .with_max_budget(Duration::ZERO)
+}
+
+fn request_current_slot() {
+    slot::with_current(|slot| {
+        slot.expect("active worker preemption slot").request();
+    });
 }
 
 #[test]
@@ -143,7 +139,7 @@ fn soft_preempts_ready_mpsc_recv_current_thread() {
 }
 
 #[test]
-fn soft_preempts_current_slot_checkpoint() {
+fn soft_preempts_slot_checkpoint() {
     let rt = Builder::new_current_thread()
         .preemption(soft_cfg(5))
         .build()
@@ -160,7 +156,7 @@ fn soft_preempts_current_slot_checkpoint() {
         let a = tokio::spawn(async move {
             for _ in 0..30 {
                 spin_for(Duration::from_millis(2));
-                CurrentSlot.checkpoint().await;
+                checkpoint().await;
             }
             a_finished_for_a.store(true, Ordering::SeqCst);
         });
@@ -177,7 +173,7 @@ fn soft_preempts_current_slot_checkpoint() {
 
     assert!(
         b_ran_before_a_finished.load(Ordering::SeqCst),
-        "CurrentSlot.checkpoint().await should yield when soft preemption fires"
+        "preempt::checkpoint().await should yield when soft preemption fires"
     );
 }
 
@@ -320,7 +316,7 @@ fn work_aware_does_not_preempt_uncontended_task_with_idle_worker() {
         tokio::spawn(async move {
             for _ in 0..15 {
                 spin_for(Duration::from_millis(2));
-                if CurrentSlot.is_requested() {
+                if is_requested() {
                     ever_requested.store(true, Ordering::SeqCst);
                 }
                 if !coop::has_budget_remaining() {
@@ -345,8 +341,8 @@ fn work_aware_does_not_preempt_uncontended_task_with_idle_worker() {
 
 #[test]
 fn work_aware_preempts_for_driver_when_all_workers_busy() {
-    // 1 worker + time driver enabled: `all_workers_busy() && driver_enabled()`
-    // is true even with no sibling tasks queued, preventing driver starvation.
+    // 1 worker + time driver enabled: driver is unparked so global work is
+    // reported even with no sibling tasks queued, preventing driver starvation.
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_time()
@@ -361,7 +357,7 @@ fn work_aware_preempts_for_driver_when_all_workers_busy() {
         tokio::spawn(async move {
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(200) {
-                if CurrentSlot.is_requested() {
+                if is_requested() {
                     saw_preempt.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -380,16 +376,15 @@ fn work_aware_preempts_for_driver_when_all_workers_busy() {
 
 #[test]
 fn unconstrained_ignores_soft_preemption_and_preserves_timeout_and_joinset() {
-    // Unconditional soft preemption (no `.when(...)` guard).
-    let unconditional_soft = PreemptionConfig::new(Soft)
-        .with_monitor(
-            WallClock,
-            SumMeter::<Duration>::new(),
-            once(
-                Threshold::fixed(Duration::from_millis(2), Action::Yield),
-                deliver(Soft),
-            ),
-        )
+    // Unconditional soft preemption via `custom_monitor`.
+    let unconditional_soft = PreemptionConfig::soft(Duration::from_millis(2))
+        .custom_monitor(|snap: WorkerSnapshot<'_>| {
+            if !snap.soft_fired && snap.elapsed >= Duration::from_millis(2) {
+                PreemptAction::SOFT
+            } else {
+                PreemptAction::NONE
+            }
+        })
         .tick_interval(Duration::from_millis(1));
 
     let rt = Builder::new_multi_thread()
@@ -405,29 +400,25 @@ fn unconstrained_ignores_soft_preemption_and_preserves_timeout_and_joinset() {
             // unconstrained section.
             let mut join_set = JoinSet::new();
             join_set.spawn(async { 7usize });
-            // Yield once so the spawned JoinSet task finishes.
             task::yield_now().await;
 
             // 1. Inside `task::unconstrained`, soft preemption must not hide
             //    cooperative budget or force `consume_budget` to yield.
             task::unconstrained(async {
-                // Spin inside a single poll until Sysmon sets the soft request.
                 let start = Instant::now();
-                while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_millis(200) {
+                while !is_requested() && start.elapsed() < Duration::from_millis(200) {
                     spin_for(Duration::from_millis(1));
                 }
                 assert!(
-                    CurrentSlot.is_requested(),
-                    "precondition: Sysmon should have flagged CurrentSlot"
+                    is_requested(),
+                    "precondition: Sysmon should have flagged current slot"
                 );
 
-                // `unconstrained` must hide soft preemption from coop checks.
                 assert!(
                     coop::has_budget_remaining(),
                     "has_budget_remaining must stay true inside unconstrained"
                 );
 
-                // `consume_budget().await` must not yield inside unconstrained.
                 {
                     let consume = coop::consume_budget();
                     tokio::pin!(consume);
@@ -441,15 +432,14 @@ fn unconstrained_ignores_soft_preemption_and_preserves_timeout_and_joinset() {
             })
             .await;
 
-            // 2. Outside `task::unconstrained` (normal constrained poll) with
-            //    soft preemption actively signaled:
+            // 2. Outside `task::unconstrained` with soft preemption signaled:
             //    - `JoinSet::try_join_next` uses `unconstrained` internally and
             //      must still observe the finished task immediately.
             let start = Instant::now();
-            while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_millis(200) {
+            while !is_requested() && start.elapsed() < Duration::from_millis(200) {
                 spin_for(Duration::from_millis(1));
             }
-            assert!(CurrentSlot.is_requested());
+            assert!(is_requested());
             assert!(
                 !coop::has_budget_remaining(),
                 "constrained task must observe soft preemption via has_budget_remaining"
@@ -468,10 +458,10 @@ fn unconstrained_ignores_soft_preemption_and_preserves_timeout_and_joinset() {
             );
             let spin_until_preempted = std::future::poll_fn(|_cx| {
                 let start = Instant::now();
-                while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_millis(200) {
+                while !is_requested() && start.elapsed() < Duration::from_millis(200) {
                     spin_for(Duration::from_millis(1));
                 }
-                assert!(CurrentSlot.is_requested());
+                assert!(is_requested());
                 std::task::Poll::<()>::Pending
             });
             let timed = tokio::time::timeout_at(past_deadline, spin_until_preempted);
@@ -489,25 +479,22 @@ fn unconstrained_ignores_soft_preemption_and_preserves_timeout_and_joinset() {
 }
 
 #[test]
-fn composable_custom_monitor_and_deliver_telemetry() {
+fn custom_monitor_and_telemetry_hook() {
     let telemetry_hits = Arc::new(AtomicUsize::new(0));
     let hits_for_hook = Arc::clone(&telemetry_hits);
 
-    let meter = SumMeter::<Duration>::new().tee(SumMeter::<u64>::new().with_sample(1));
-    let policy = Threshold::fixed(Duration::from_millis(4), Action::Yield)
-        .map_reading(|(elapsed, _ticks)| elapsed)
-        .and(Threshold::fixed(2_u64, ()).map_reading(|(_elapsed, ticks)| ticks))
-        .when(|ctx: &PreemptContext| ctx.has_queued_tasks());
-
-    let delivery = (
-        deliver(Soft),
-        deliver_fn(move |_target, _action: &Action| {
-            hits_for_hook.fetch_add(1, Ordering::Relaxed);
-        }),
-    );
-
-    let cfg = PreemptionConfig::new(Soft)
-        .with_monitor(WallClock, meter, once(policy, delivery))
+    let cfg = PreemptionConfig::soft(Duration::from_millis(4))
+        .custom_monitor(move |snap: WorkerSnapshot<'_>| {
+            if !snap.soft_fired
+                && snap.elapsed >= Duration::from_millis(4)
+                && snap.has_pending_work()
+            {
+                hits_for_hook.fetch_add(1, Ordering::Relaxed);
+                PreemptAction::SOFT
+            } else {
+                PreemptAction::NONE
+            }
+        })
         .tick_interval(Duration::from_millis(1));
 
     let rt = Builder::new_current_thread()
@@ -544,122 +531,71 @@ fn composable_custom_monitor_and_deliver_telemetry() {
     assert!(b_ran_before_a_finished.load(Ordering::SeqCst));
     assert!(
         telemetry_hits.load(Ordering::Relaxed) >= 1,
-        "custom deliver_fn telemetry hook should fire on preemption"
+        "custom_monitor telemetry hook should fire on preemption"
     );
 }
 
 #[test]
-fn composable_cpu_monitor_and_worker_sample_monitor() {
-    // 1. Per-worker ThreadCpuClock monitor
-    let cpu_hits = Arc::new(AtomicUsize::new(0));
-    let cpu_hits_hook = Arc::clone(&cpu_hits);
+fn thread_cpu_clock_mode_monitor_on_current_and_multi_thread() {
+    for is_mt in [false, true] {
+        let cpu_hits = Arc::new(AtomicUsize::new(0));
+        let cpu_hits_hook = Arc::clone(&cpu_hits);
 
-    let cpu_cfg = PreemptionConfig::new(Soft)
-        .with_cpu_monitor(
-            SumMeter::<Duration>::new(),
-            once(
-                Threshold::fixed(Duration::from_millis(5), Action::Yield)
-                    .when(PreemptContext::has_pending_work),
-                (
-                    deliver(Soft),
-                    deliver_fn(move |_, _| {
-                        cpu_hits_hook.fetch_add(1, Ordering::Relaxed);
-                    }),
-                ),
-            ),
-        )
-        .tick_interval(Duration::from_millis(1));
+        let cpu_cfg = PreemptionConfig::soft(Duration::from_millis(5))
+            .clock_mode(ClockMode::ThreadCpu)
+            .custom_monitor(move |snap: WorkerSnapshot<'_>| {
+                if !snap.soft_fired
+                    && snap.elapsed >= Duration::from_millis(5)
+                    && snap.has_pending_work()
+                {
+                    cpu_hits_hook.fetch_add(1, Ordering::Relaxed);
+                    PreemptAction::SOFT
+                } else {
+                    PreemptAction::NONE
+                }
+            })
+            .tick_interval(Duration::from_millis(1));
 
-    let rt_cpu = Builder::new_current_thread()
-        .preemption(cpu_cfg)
-        .build()
-        .unwrap();
+        let rt = if is_mt {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .preemption(cpu_cfg)
+                .build()
+                .unwrap()
+        } else {
+            Builder::new_current_thread()
+                .preemption(cpu_cfg)
+                .build()
+                .unwrap()
+        };
 
-    let cpu_interleaved = Arc::new(AtomicBool::new(false));
-    let cpu_a_done = Arc::new(AtomicBool::new(false));
+        let interleaved = Arc::new(AtomicBool::new(false));
+        let a_done = Arc::new(AtomicBool::new(false));
 
-    rt_cpu.block_on(async {
-        let done_a = Arc::clone(&cpu_a_done);
-        let done_b = Arc::clone(&cpu_a_done);
-        let flag = Arc::clone(&cpu_interleaved);
+        rt.block_on(async {
+            let done_a = Arc::clone(&a_done);
+            let done_b = Arc::clone(&a_done);
+            let flag = Arc::clone(&interleaved);
 
-        let a = tokio::spawn(async move {
-            for _ in 0..30 {
-                spin_for(Duration::from_millis(2));
-                coop::consume_budget().await;
-            }
-            done_a.store(true, Ordering::SeqCst);
+            let a = tokio::spawn(async move {
+                for _ in 0..30 {
+                    spin_for(Duration::from_millis(2));
+                    coop::consume_budget().await;
+                }
+                done_a.store(true, Ordering::SeqCst);
+            });
+            let b = tokio::spawn(async move {
+                if !done_b.load(Ordering::SeqCst) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            });
+            a.await.unwrap();
+            b.await.unwrap();
         });
-        let b = tokio::spawn(async move {
-            if !done_b.load(Ordering::SeqCst) {
-                flag.store(true, Ordering::SeqCst);
-            }
-        });
-        a.await.unwrap();
-        b.await.unwrap();
-    });
 
-    assert!(cpu_interleaved.load(Ordering::SeqCst));
-    assert!(cpu_hits.load(Ordering::Relaxed) >= 1);
-
-    // 2. Dual Wall + CPU WorkerSample monitor (`wall >= 10s OR cpu >= 5ms`)
-    let sample_hits = Arc::new(AtomicUsize::new(0));
-    let sample_hits_hook = Arc::clone(&sample_hits);
-
-    let sample_meter = SumMeter::<Duration>::new()
-        .map_sample(WorkerSample::wall)
-        .tee(SumMeter::<Duration>::new().map_sample(WorkerSample::cpu));
-    let sample_policy = Threshold::fixed(Duration::from_secs(10), Action::Yield)
-        .zip_or(Threshold::fixed(Duration::from_millis(5), Action::Yield))
-        .when(PreemptContext::has_pending_work);
-
-    let sample_cfg = PreemptionConfig::new(Soft)
-        .with_worker_sample_monitor(
-            sample_meter,
-            once(
-                sample_policy,
-                (
-                    deliver(Soft),
-                    deliver_fn(move |_, _| {
-                        sample_hits_hook.fetch_add(1, Ordering::Relaxed);
-                    }),
-                ),
-            ),
-        )
-        .tick_interval(Duration::from_millis(1));
-
-    let rt_sample = Builder::new_multi_thread()
-        .worker_threads(1)
-        .preemption(sample_cfg)
-        .build()
-        .unwrap();
-
-    let sample_interleaved = Arc::new(AtomicBool::new(false));
-    let sample_a_done = Arc::new(AtomicBool::new(false));
-
-    rt_sample.block_on(async {
-        let done_a = Arc::clone(&sample_a_done);
-        let done_b = Arc::clone(&sample_a_done);
-        let flag = Arc::clone(&sample_interleaved);
-
-        let a = tokio::spawn(async move {
-            for _ in 0..30 {
-                spin_for(Duration::from_millis(2));
-                coop::consume_budget().await;
-            }
-            done_a.store(true, Ordering::SeqCst);
-        });
-        let b = tokio::spawn(async move {
-            if !done_b.load(Ordering::SeqCst) {
-                flag.store(true, Ordering::SeqCst);
-            }
-        });
-        a.await.unwrap();
-        b.await.unwrap();
-    });
-
-    assert!(sample_interleaved.load(Ordering::SeqCst));
-    assert!(sample_hits.load(Ordering::Relaxed) >= 1);
+        assert!(interleaved.load(Ordering::SeqCst), "is_mt={is_mt}");
+        assert!(cpu_hits.load(Ordering::Relaxed) >= 1, "is_mt={is_mt}");
+    }
 }
 
 #[test]
@@ -667,20 +603,15 @@ fn block_in_place_is_exempt_from_preemption() {
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_hook = Arc::clone(&hits);
 
-    let cfg = PreemptionConfig::new(Soft)
-        .with_monitor(
-            WallClock,
-            SumMeter::<Duration>::new(),
-            once(
-                Threshold::fixed(Duration::from_millis(3), Action::Yield),
-                (
-                    deliver(Soft),
-                    deliver_fn(move |_, _| {
-                        hits_hook.fetch_add(1, Ordering::Relaxed);
-                    }),
-                ),
-            ),
-        )
+    let cfg = PreemptionConfig::soft(Duration::from_millis(3))
+        .custom_monitor(move |snap: WorkerSnapshot<'_>| {
+            if !snap.soft_fired && snap.elapsed >= Duration::from_millis(3) {
+                hits_hook.fetch_add(1, Ordering::Relaxed);
+                PreemptAction::SOFT
+            } else {
+                PreemptAction::NONE
+            }
+        })
         .tick_interval(Duration::from_millis(1));
 
     let rt = Builder::new_multi_thread()
@@ -694,7 +625,7 @@ fn block_in_place_is_exempt_from_preemption() {
             task::block_in_place(|| {
                 std::thread::sleep(Duration::from_millis(35));
                 assert!(
-                    !CurrentSlot.is_requested(),
+                    !is_requested(),
                     "block_in_place must exempt the worker slot from preemption"
                 );
             });
@@ -713,7 +644,7 @@ fn block_in_place_is_exempt_from_preemption() {
 #[cfg(feature = "preempt-hard")]
 #[test]
 fn hard_preemption_rejected_on_local_runtime() {
-    let hard_cfg = PreemptionConfig::new(tokio::runtime::preempt::protocol::Hard);
+    let hard_cfg = PreemptionConfig::hard(Duration::from_millis(5));
 
     // LocalRuntime always rejects Hard with InvalidInput because !Send tasks
     // sharing Rc/Cell/RefCell are unsound under asynchronous preemption.
@@ -738,7 +669,6 @@ fn multiple_runtimes_share_sysmon_and_respawn_after_teardown() {
         .build()
         .unwrap();
 
-    // Both runtimes work concurrently on the shared Sysmon.
     let verify = |rt: &tokio::runtime::Runtime| {
         let interleaved = Arc::new(AtomicBool::new(false));
         let a_done = Arc::new(AtomicBool::new(false));
@@ -767,14 +697,11 @@ fn multiple_runtimes_share_sysmon_and_respawn_after_teardown() {
     verify(&rt1);
     verify(&rt2);
 
-    // Drop rt1; rt2 must keep working.
     drop(rt1);
     verify(&rt2);
 
-    // Drop rt2 (last live runtime -> shared Sysmon shuts down cleanly).
     drop(rt2);
 
-    // Re-creating a fresh runtime must spawn a fresh shared Sysmon and work.
     let rt3 = Builder::new_current_thread()
         .preemption(make_cfg())
         .build()
@@ -783,26 +710,28 @@ fn multiple_runtimes_share_sysmon_and_respawn_after_teardown() {
 }
 
 #[test]
-fn stage_combinators_when_and_map_context() {
+fn custom_monitor_factory_supports_stateful_per_runtime_rules() {
     let hits = Arc::new(AtomicUsize::new(0));
-    let hits_hook = Arc::clone(&hits);
+    let hits_for_factory = Arc::clone(&hits);
 
-    // Gate at the Stage layer with `Stage::when` and `Stage::map_context` /
-    // `Stage::map_reading`.
-    let stage = once(
-        Threshold::fixed(Duration::from_millis(4), Action::Yield),
-        (
-            deliver(Soft),
-            deliver_fn(move |_, _| {
-                hits_hook.fetch_add(1, Ordering::Relaxed);
-            }),
-        ),
-    )
-    .map_context(|_ctx: PreemptContext| ())
-    .when(PreemptContext::has_queued_tasks);
-
-    let cfg = PreemptionConfig::new(Soft)
-        .with_monitor(WallClock, SumMeter::<Duration>::new(), stage)
+    let cfg = PreemptionConfig::soft(Duration::from_millis(4))
+        .custom_monitor_factory(move || {
+            let hits = Arc::clone(&hits_for_factory);
+            let mut ticks_seen = 0_u64;
+            move |snap: WorkerSnapshot<'_>| {
+                ticks_seen = ticks_seen.saturating_add(1);
+                if !snap.soft_fired
+                    && ticks_seen >= 2
+                    && snap.elapsed >= Duration::from_millis(4)
+                    && snap.has_pending_work()
+                {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    PreemptAction::SOFT
+                } else {
+                    PreemptAction::NONE
+                }
+            }
+        })
         .tick_interval(Duration::from_millis(1));
 
     let rt = Builder::new_current_thread()
@@ -839,16 +768,15 @@ fn stage_combinators_when_and_map_context() {
 }
 
 #[test]
-fn nested_exempt_guards_preserve_outer_exemption() {
-    let cfg = PreemptionConfig::new(Soft)
-        .with_monitor(
-            WallClock,
-            SumMeter::<Duration>::new(),
-            once(
-                Threshold::fixed(Duration::from_millis(3), Action::Yield),
-                deliver(Soft),
-            ),
-        )
+fn nested_exempt_scopes_preserve_outer_exemption() {
+    let cfg = PreemptionConfig::soft(Duration::from_millis(3))
+        .custom_monitor(|snap: WorkerSnapshot<'_>| {
+            if !snap.soft_fired && snap.elapsed >= Duration::from_millis(3) {
+                PreemptAction::SOFT
+            } else {
+                PreemptAction::NONE
+            }
+        })
         .tick_interval(Duration::from_millis(1));
 
     let rt = Builder::new_current_thread()
@@ -858,27 +786,38 @@ fn nested_exempt_guards_preserve_outer_exemption() {
 
     rt.block_on(async {
         // Outer exemption remains active across inner `exempt(...)` exit.
-        let outer = exempt_guard();
         exempt(|| {
+            exempt(|| {
+                spin_for(Duration::from_millis(15));
+                assert!(!is_requested());
+            });
+            // Inner exited, outer still held -> still exempt.
             spin_for(Duration::from_millis(15));
-            assert!(!CurrentSlot.is_requested());
+            assert!(
+                !is_requested(),
+                "outer exempt scope must stay active after inner exempt finishes"
+            );
         });
-        // Inner exited, outer still held -> still exempt.
-        spin_for(Duration::from_millis(15));
-        assert!(
-            !CurrentSlot.is_requested(),
-            "outer exempt_guard must stay active after inner exempt finishes"
-        );
-        drop(outer);
 
-        // Once outermost exemption drops, Sysmon fires soft preemption normally.
+        // Slot-bound `exempt_guard(&slot)` also nests safely.
+        slot::with_current(|s| {
+            let slot = s.expect("active worker slot");
+            let g1 = slot.exempt_guard();
+            let g2 = slot.exempt_guard();
+            drop(g1);
+            assert!(slot.is_exempt());
+            drop(g2);
+            assert!(!slot.is_exempt());
+        });
+
+        // Once outermost exemption exits, Sysmon fires soft preemption normally.
         let start = Instant::now();
-        while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_millis(200) {
+        while !is_requested() && start.elapsed() < Duration::from_millis(200) {
             spin_for(Duration::from_millis(1));
         }
         assert!(
-            CurrentSlot.is_requested(),
-            "soft preemption should resume after outermost exempt_guard drops"
+            is_requested(),
+            "soft preemption should resume after outermost exempt exits"
         );
     });
 }
@@ -893,9 +832,8 @@ fn assert_two_tasks_alternate(rt: &tokio::runtime::Runtime) {
             let switches = Arc::clone(&switches);
             tokio::spawn(async move {
                 // 30 iterations << 128 coop budget; without Defer visibility in
-                // PreemptContext, once task 1 yields into Defer, task 2 would
-                // see 0 queued tasks and run straight to completion with <= 2
-                // switches.
+                // `slot.has_local_work()`, once task 1 yields into Defer, task 2
+                // would see 0 queued tasks and run straight to completion.
                 for _ in 0..30 {
                     let prev = last_runner.swap(id, Ordering::SeqCst);
                     if prev != 0 && prev != id {
@@ -958,13 +896,11 @@ fn work_aware_preempts_driver_starvation_with_idle_condvar_worker() {
     rt.block_on(async {
         let saw_preempt = Arc::clone(&saw_preempt);
         tokio::spawn(async move {
-            // Sleep briefly so both workers park (one on the driver, one on condvar),
-            // and the timer wakeup resumes this task on the driver-holding worker.
             tokio::time::sleep(Duration::from_millis(15)).await;
 
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(200) {
-                if CurrentSlot.is_requested() {
+                if is_requested() {
                     saw_preempt.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -1000,10 +936,6 @@ fn nested_block_in_place_with_block_on_does_not_starve_sysmon() {
 
         tokio::spawn(async move {
             task::block_in_place(move || {
-                // Re-enter runtime on the same thread via `block_on` and nest a
-                // second `block_in_place`. This must not double-decrement
-                // `Activity` and put Sysmon to sleep while the replacement
-                // worker runs tasks A and B.
                 let inner_handle = handle.clone();
                 handle.block_on(async move {
                     task::block_in_place(move || {
@@ -1111,11 +1043,8 @@ fn soft_block_in_place_handle_block_on_does_not_deadlock_on_signaled_slot() {
             });
 
             let main_task = tokio::spawn(async move {
-                // Spin until soft preemption raises `CurrentSlot.is_requested()`
-                // on this worker turn, then immediately enter `block_in_place`
-                // + `Handle::block_on` with a cooperative budget check.
                 let start = Instant::now();
-                while !CurrentSlot.is_requested() {
+                while !is_requested() {
                     assert!(
                         start.elapsed() < Duration::from_secs(3),
                         "soft preemption signal never arrived"
@@ -1168,7 +1097,7 @@ fn soft_multi_thread_drop_preempts_checkpoint_loop_to_exit() {
             started_clone.store(true, Ordering::Release);
             loop {
                 spin_for(Duration::from_millis(1));
-                CurrentSlot.checkpoint().await;
+                checkpoint().await;
             }
         });
 
@@ -1189,22 +1118,19 @@ fn soft_multi_thread_drop_preempts_checkpoint_loop_to_exit() {
 }
 
 #[test]
-fn composable_signal_gate_yields_without_sysmon() {
+fn unmonitored_slot_request_yields_and_respects_unconstrained_exempt_and_budget() {
     for is_mt in [true, false] {
-        let signal = Arc::new(Signal::new());
-        let sig_for_gate = Arc::clone(&signal);
-
-        // No `.with_monitor(...)` -> no Sysmon thread; cooperative preemption is
-        // driven solely by the caller-supplied composable Signal gate.
-        let cfg = PreemptionConfig::new(Soft).with_gate(sig_for_gate);
+        let cfg = PreemptionConfig::unmonitored(Duration::from_millis(5));
         let rt = if is_mt {
             Builder::new_multi_thread()
                 .worker_threads(1)
+                .enable_time()
                 .preemption(cfg)
                 .build()
                 .unwrap()
         } else {
             Builder::new_current_thread()
+                .enable_time()
                 .preemption(cfg)
                 .build()
                 .unwrap()
@@ -1212,266 +1138,106 @@ fn composable_signal_gate_yields_without_sysmon() {
         #[cfg(target_has_atomic = "64")]
         let metrics = rt.metrics();
 
-        // 1. Signal unset -> task A does not yield within Tokio's 128 budget.
-        let b_ran_unset = Arc::new(AtomicBool::new(false));
-        let a_done_unset = Arc::new(AtomicBool::new(false));
+        // 1. Unsignaled slot does not force yields or inflate soft_preempt_count,
+        //    even when exhausting all 128 cooperative budget units.
         rt.block_on(async {
-            let done_a = Arc::clone(&a_done_unset);
-            let done_b = Arc::clone(&a_done_unset);
-            let flag = Arc::clone(&b_ran_unset);
-
-            let a = tokio::spawn(async move {
-                for _ in 0..30 {
-                    coop::consume_budget().await;
-                }
-                done_a.store(true, Ordering::SeqCst);
-            });
-            let b = tokio::spawn(async move {
-                if !done_b.load(Ordering::SeqCst) {
-                    flag.store(true, Ordering::SeqCst);
-                }
-            });
-            a.await.unwrap();
-            b.await.unwrap();
-        });
-        assert!(
-            !b_ran_unset.load(Ordering::SeqCst),
-            "unset signal gate must not force yields (is_mt={is_mt})"
-        );
-        #[cfg(target_has_atomic = "64")]
-        assert_eq!(metrics.worker_soft_preempt_count(0), 0);
-
-        // 2. Signal raised -> yields at consume_budget and ready mpsc::recv,
-        //    demotes LIFO, increments soft preempt metric, and respects
-        //    `task::unconstrained` and `exempt`.
-        signal.request();
-        let b_ran_set = Arc::new(AtomicBool::new(false));
-        let a_done_set = Arc::new(AtomicBool::new(false));
-        let sig_for_task = Arc::clone(&signal);
-        rt.block_on(async {
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            for i in 0..16usize {
-                tx.send(i).unwrap();
-            }
-            drop(tx);
-
-            let done_a = Arc::clone(&a_done_set);
-            let done_b = Arc::clone(&a_done_set);
-            let flag = Arc::clone(&b_ran_set);
-            let sig_for_b = Arc::clone(&sig_for_task);
-
-            let a = tokio::spawn(async move {
-                // Unconstrained ignores the custom gate.
-                task::unconstrained(async {
-                    assert!(coop::has_budget_remaining());
-                    let consume = coop::consume_budget();
-                    tokio::pin!(consume);
+            tokio::spawn(async {
+                for _ in 0..128 {
+                    let fut = coop::consume_budget();
+                    tokio::pin!(fut);
                     let waker = std::task::Waker::noop();
                     let mut cx = std::task::Context::from_waker(waker);
-                    assert!(consume.as_mut().poll(&mut cx).is_ready());
+                    assert!(fut.as_mut().poll(&mut cx).is_ready());
+                }
+                let extra = coop::consume_budget();
+                tokio::pin!(extra);
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                assert!(extra.as_mut().poll(&mut cx).is_pending());
+            })
+            .await
+            .unwrap();
+        });
+        #[cfg(target_has_atomic = "64")]
+        assert_eq!(
+            metrics.worker_soft_preempt_count(0),
+            0,
+            "plain 128-unit coop exhaustion must not inflate worker_soft_preempt_count (is_mt={is_mt})"
+        );
+
+        // 2. Raising the current slot's signal yields at `consume_budget`,
+        //    respects `task::unconstrained` and `exempt`, increments metrics,
+        //    and resets cleanly on the next poll so `coop::cooperative` makes progress.
+        let b_ran_before_a = Arc::new(AtomicBool::new(false));
+        let a_done = Arc::new(AtomicBool::new(false));
+        rt.block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tx.send(42usize).unwrap();
+            tx.send(43usize).unwrap();
+
+            let done_a = Arc::clone(&a_done);
+            let done_b = Arc::clone(&a_done);
+            let flag = Arc::clone(&b_ran_before_a);
+
+            let a = tokio::spawn(async move {
+                request_current_slot();
+                assert!(!coop::has_budget_remaining());
+
+                // `exempt` suppresses slot signal inside its scope.
+                exempt(|| {
+                    assert!(coop::has_budget_remaining());
+                    let fut = coop::consume_budget();
+                    tokio::pin!(fut);
+                    let waker = std::task::Waker::noop();
+                    let mut cx = std::task::Context::from_waker(waker);
+                    assert!(fut.as_mut().poll(&mut cx).is_ready());
+                });
+                assert!(!coop::has_budget_remaining());
+
+                // `unconstrained` ignores the slot signal.
+                task::unconstrained(async {
+                    assert!(coop::has_budget_remaining());
+                    let fut = coop::consume_budget();
+                    tokio::pin!(fut);
+                    let waker = std::task::Waker::noop();
+                    let mut cx = std::task::Context::from_waker(waker);
+                    assert!(fut.as_mut().poll(&mut cx).is_ready());
                 })
                 .await;
 
-                // First cooperative unit in a poll always succeeds so sticky
-                // gates never livelock; once committed, `has_budget_remaining()`
-                // accurately reflects the raised sticky signal gate read-only,
-                // while `exempt(...)` suppresses the gate inside its scope.
-                assert!(coop::has_budget_remaining());
+                // Constrained `consume_budget().await` yields & soft-demotes.
                 coop::consume_budget().await;
-                assert!(!coop::has_budget_remaining());
-                exempt(|| {
-                    assert!(
-                        coop::has_budget_remaining(),
-                        "exempt() must suppress runtime Gate before latch"
-                    );
-                });
-                {
-                    let second = coop::consume_budget();
-                    tokio::pin!(second);
-                    let waker = std::task::Waker::noop();
-                    let mut cx = std::task::Context::from_waker(waker);
-                    assert!(second.as_mut().poll(&mut cx).is_pending());
-                }
-                assert!(!coop::has_budget_remaining());
-                exempt(|| {
-                    assert!(
-                        coop::has_budget_remaining(),
-                        "exempt() must suppress runtime Gate even after latch"
-                    );
-                });
-                assert!(!coop::has_budget_remaining());
 
-                while let Some(_item) = rx.recv().await {}
+                // Fresh poll clears the slot signal automatically.
+                assert!(!is_requested());
+                assert!(coop::has_budget_remaining());
+                assert_eq!(coop::cooperative(rx.recv()).await, Some(42));
+                assert_eq!(coop::cooperative(rx.recv()).await, Some(43));
+
                 done_a.store(true, Ordering::SeqCst);
             });
+
             let b = tokio::spawn(async move {
                 if !done_b.load(Ordering::SeqCst) {
                     flag.store(true, Ordering::SeqCst);
                 }
-                // Clear signal once B has run so A finishes promptly.
-                sig_for_b.clear();
             });
+
             a.await.unwrap();
             b.await.unwrap();
         });
 
         assert!(
-            b_ran_set.load(Ordering::SeqCst),
-            "raised signal gate must yield task A to sibling B (is_mt={is_mt})"
+            b_ran_before_a.load(Ordering::SeqCst),
+            "signaled slot must yield task A to sibling B (is_mt={is_mt})"
         );
         #[cfg(target_has_atomic = "64")]
         assert!(
             metrics.worker_soft_preempt_count(0) > 0,
-            "custom Gate yield must increment worker_soft_preempt_count (is_mt={is_mt})"
+            "slot soft yield must increment worker_soft_preempt_count (is_mt={is_mt})"
         );
         drop(rt);
     }
-}
-
-#[test]
-fn composable_controller_and_chained_gates() {
-    static PRESSURE: Signal = Signal::new();
-    PRESSURE.clear();
-
-    // Chain `&'static Signal` and a stateful `Controller` gate via `.with_gate(...)`.
-    let every_6_checks = Controller::new(
-        SumMeter::new().with_sample(1_u32),
-        Threshold::fixed(6, Action::Yield),
-    );
-    let cfg = PreemptionConfig::new(Soft)
-        .with_gate(&PRESSURE)
-        .with_gate(every_6_checks);
-
-    let rt = Builder::new_current_thread()
-        .enable_time()
-        .preemption(cfg)
-        .build()
-        .unwrap();
-
-    // 1. Stateful Controller forces alternation well below Tokio's 128 budget.
-    let last_runner = Arc::new(AtomicUsize::new(0));
-    let switches = Arc::new(AtomicUsize::new(0));
-    rt.block_on(async {
-        let spawn_task = |id: usize| {
-            let last = Arc::clone(&last_runner);
-            let sw = Arc::clone(&switches);
-            tokio::spawn(async move {
-                for _ in 0..24 {
-                    let prev = last.swap(id, Ordering::SeqCst);
-                    if prev != 0 && prev != id {
-                        sw.fetch_add(1, Ordering::SeqCst);
-                    }
-                    coop::consume_budget().await;
-                }
-            })
-        };
-        let a = spawn_task(1);
-        let b = spawn_task(2);
-        a.await.unwrap();
-        b.await.unwrap();
-    });
-    assert!(
-        switches.load(Ordering::SeqCst) >= 4,
-        "stateful Controller gate should force multiple yields within 24 checks, got {}",
-        switches.load(Ordering::SeqCst)
-    );
-
-    // 2. When Controller trips mid-poll, `ActiveGate`'s per-poll latch keeps
-    //    `coop::has_budget_remaining() == false` so `tokio::time::timeout_at`
-    //    evaluates its elapsed deadline under `unconstrained` immediately.
-    rt.block_on(async {
-        tokio::spawn(async {
-            // Drain to a fresh controller reset on poll boundary.
-            for _ in 0..6 {
-                coop::consume_budget().await;
-            }
-            let past_deadline = tokio::time::Instant::now();
-            tokio::time::sleep(Duration::from_millis(5)).await;
-
-            // Advance until the Controller triggers in the middle of this poll.
-            let trip_controller = std::future::poll_fn(|cx| {
-                for _ in 0..16 {
-                    match coop::poll_proceed(cx) {
-                        std::task::Poll::Ready(restore) => restore.made_progress(),
-                        std::task::Poll::Pending => {
-                            assert!(
-                                !coop::has_budget_remaining(),
-                                "latched Controller trigger must keep has_budget_remaining() false"
-                            );
-                            return std::task::Poll::<()>::Pending;
-                        }
-                    }
-                }
-                panic!("Controller gate should have tripped within 16 checks");
-            });
-
-            let timed = tokio::time::timeout_at(past_deadline, trip_controller);
-            tokio::pin!(timed);
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
-            assert!(
-                matches!(timed.as_mut().poll(&mut cx), std::task::Poll::Ready(Err(_))),
-                "elapsed timeout must fire immediately when stateful Controller gate trips mid-poll"
-            );
-        })
-        .await
-        .unwrap();
-    });
-
-    // 3. Raising `&PRESSURE` short-circuits ahead of Controller while still
-    //    guaranteeing forward progress (no livelock on JoinHandle::poll).
-    PRESSURE.request();
-    rt.block_on(async {
-        tokio::spawn(async {
-            // First coop op proceeds, then `has_budget_remaining()` immediately
-            // reports `&PRESSURE` read-only and the second coop check latches
-            // the gate without waiting for Controller's 6 checks.
-            assert!(coop::has_budget_remaining());
-            coop::consume_budget().await;
-            assert!(!coop::has_budget_remaining());
-            let second = coop::consume_budget();
-            tokio::pin!(second);
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
-            assert!(second.as_mut().poll(&mut cx).is_pending());
-            assert!(!coop::has_budget_remaining());
-        })
-        .await
-        .unwrap();
-    });
-    PRESSURE.clear();
-    drop(rt);
-
-    // 4. Tuple gate `(&PRESSURE, controller)` works on `LocalRuntime` too.
-    let local_rt = Builder::new_current_thread()
-        .preemption(PreemptionConfig::new(Soft).with_gate((&PRESSURE, every_6_checks)))
-        .build_local(LocalOptions::default())
-        .unwrap();
-
-    let local_interleaved = Rc::new(Cell::new(false));
-    let local_a_done = Rc::new(Cell::new(false));
-    local_rt.block_on(async {
-        let done_a = Rc::clone(&local_a_done);
-        let done_b = Rc::clone(&local_a_done);
-        let flag = Rc::clone(&local_interleaved);
-        let a = task::spawn_local(async move {
-            for _ in 0..24 {
-                coop::consume_budget().await;
-            }
-            done_a.set(true);
-        });
-        let b = task::spawn_local(async move {
-            if !done_b.get() {
-                flag.set(true);
-            }
-        });
-        a.await.unwrap();
-        b.await.unwrap();
-    });
-    assert!(
-        local_interleaved.get(),
-        "tuple gate should cooperatively preempt LocalRuntime tasks"
-    );
 }
 
 #[test]
@@ -1479,7 +1245,7 @@ fn external_slot_registry_drives_soft_preemption_without_tokio_sysmon() {
     let registry = SlotRegistry::with_capacity(2);
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
-        .preemption(PreemptionConfig::new(Soft).with_registry(registry.clone()))
+        .preemption(PreemptionConfig::unmonitored(Duration::from_millis(4)).registry(registry.clone()))
         .build()
         .unwrap();
 
@@ -1487,13 +1253,7 @@ fn external_slot_registry_drives_soft_preemption_without_tokio_sysmon() {
     let stop_mon = Arc::clone(&stop);
     let mon_registry = registry.clone();
     let monitor_thread = std::thread::spawn(move || {
-        let mut monitor = Monitor::dynamic(
-            SumMeter::<Duration>::new(),
-            once(
-                Threshold::fixed(Duration::from_millis(4), Action::Yield),
-                deliver(Soft),
-            ),
-        );
+        let mut monitor = Monitor::new(Schedule::soft(Duration::from_millis(4)));
         let mut deliveries = 0usize;
         let mut last = Instant::now();
         while !stop_mon.load(Ordering::Acquire) {
@@ -1501,7 +1261,7 @@ fn external_slot_registry_drives_soft_preemption_without_tokio_sysmon() {
             let now = Instant::now();
             let dt = now.saturating_duration_since(last);
             last = now;
-            deliveries += monitor.tick(&mon_registry, dt, ());
+            deliveries += monitor.tick_registry(&mon_registry, dt, ClockMode::Wall, true);
         }
         deliveries
     });
@@ -1540,269 +1300,7 @@ fn external_slot_registry_drives_soft_preemption_without_tokio_sysmon() {
 }
 
 #[test]
-fn gate_has_budget_remaining_is_read_only_and_timeout_fires_fairly() {
-    #[derive(Clone)]
-    struct CountingGate<G> {
-        inner: G,
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl<G: Gate> Gate for CountingGate<G> {
-        fn is_signaled(&self) -> bool {
-            self.inner.is_signaled()
-        }
-
-        fn on_progress(&mut self) {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.on_progress();
-        }
-
-        fn reset(&mut self) {
-            self.inner.reset();
-        }
-    }
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let gate = CountingGate {
-        inner: Controller::new(
-            SumMeter::new().with_sample(1_u32),
-            Threshold::fixed(3, Action::Yield),
-        ),
-        calls: Arc::clone(&calls),
-    };
-
-    let rt = Builder::new_current_thread()
-        .enable_time()
-        .preemption(PreemptionConfig::new(Soft).with_gate(gate))
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        let calls = Arc::clone(&calls);
-        tokio::spawn(async move {
-            // 1. `has_budget_remaining()` must be strictly read-only even after
-            //    committed coop progress: it must NOT advance `Gate::on_progress`.
-            coop::consume_budget().await;
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            for _ in 0..10 {
-                assert!(coop::has_budget_remaining());
-            }
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                1,
-                "has_budget_remaining() must never step a stateful Gate"
-            );
-
-            // 2. When an inner future inside `timeout_at` triggers the stateful
-            //    `Controller(3)` gate and yields `Pending`, `Timeout::poll`
-            //    observes `!has_budget_remaining()` via the latched `PollGate`
-            //    and fires an already-elapsed deadline on the same poll.
-            let past_deadline = tokio::time::Instant::now();
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let loop_until_gate = async {
-                for _ in 0..10 {
-                    coop::consume_budget().await;
-                }
-            };
-            let timed = tokio::time::timeout_at(past_deadline, loop_until_gate);
-            tokio::pin!(timed);
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
-            assert!(
-                matches!(timed.as_mut().poll(&mut cx), std::task::Poll::Ready(Err(_))),
-                "elapsed timeout must fire on the same poll when inner future trips runtime Gate"
-            );
-        })
-        .await
-        .unwrap();
-    });
-}
-
-#[test]
-fn cooperative_wrapper_makes_progress_under_sticky_signal_gate() {
-    for is_mt in [false, true] {
-        let sig = Arc::new(Signal::new());
-        sig.request();
-
-        let cfg = PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig));
-        let rt = if is_mt {
-            Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_time()
-                .preemption(cfg)
-                .build()
-                .unwrap()
-        } else {
-            Builder::new_current_thread()
-                .enable_time()
-                .preemption(cfg)
-                .build()
-                .unwrap()
-        };
-
-        let received = rt.block_on(async {
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            tx.send(42usize).unwrap();
-            tx.send(43usize).unwrap();
-
-            tokio::time::timeout(Duration::from_secs(2), async {
-                let a = tokio::task::coop::cooperative(rx.recv()).await;
-                let b = tokio::task::coop::cooperative(rx.recv()).await;
-                (a, b)
-            })
-            .await
-            .expect("coop::cooperative(rx.recv()) must not livelock under a sticky Signal gate")
-        });
-
-        assert_eq!(received, (Some(42), Some(43)));
-    }
-}
-
-#[test]
-fn multi_thread_lifo_handoff_respects_sticky_signal_gate() {
-    let sig = Arc::new(Signal::new());
-    sig.request();
-
-    let rt = Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_time()
-        .preemption(PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)))
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
-        let (mpsc_tx, mut mpsc_rx) = mpsc::unbounded_channel::<usize>();
-        mpsc_tx.send(77).unwrap();
-
-        // Task B awaits `rx`, then runs a `coop::cooperative` receive.
-        let b = tokio::spawn(async move {
-            let v = rx.await.unwrap();
-            let got = tokio::task::coop::cooperative(mpsc_rx.recv()).await;
-            (v, got)
-        });
-
-        // Let B park on `rx`.
-        tokio::time::sleep(Duration::from_millis(5)).await;
-
-        // Task A commits 1 coop unit, wakes B into the LIFO slot, and finishes.
-        // Task C is queued alongside; neither B nor C may livelock or be polled
-        // with a stale `made_progress` flag from A.
-        let a = tokio::spawn(async move {
-            coop::consume_budget().await;
-            let _ = tx.send(99);
-        });
-        let c = tokio::spawn(async move {
-            coop::consume_budget().await;
-            123usize
-        });
-
-        let ((), res_b, res_c) = tokio::time::timeout(Duration::from_secs(2), async {
-            (a.await.unwrap(), b.await.unwrap(), c.await.unwrap())
-        })
-        .await
-        .expect("LIFO handoff under sticky Signal gate must complete promptly");
-        assert_eq!(res_b, (99, Some(77)));
-        assert_eq!(res_c, 123);
-    });
-}
-
-#[test]
-fn coop_budget_exhaustion_does_not_step_gate_or_inflate_soft_preempt_count() {
-    #[derive(Clone)]
-    struct CountingGate {
-        calls: Arc<AtomicUsize>,
-        resets: Arc<AtomicUsize>,
-        trigger_at: usize,
-    }
-
-    impl Gate for CountingGate {
-        fn is_signaled(&self) -> bool {
-            self.calls.load(Ordering::SeqCst) >= self.trigger_at
-        }
-
-        fn on_progress(&mut self) {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn reset(&mut self) {
-            self.resets.fetch_add(1, Ordering::SeqCst);
-            self.calls.store(0, Ordering::SeqCst);
-        }
-    }
-
-    for is_mt in [false, true] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let resets = Arc::new(AtomicUsize::new(0));
-        let gate = CountingGate {
-            calls: Arc::clone(&calls),
-            resets: Arc::clone(&resets),
-            // Reaches 128 only after the 128th completed progress unit; would
-            // trigger and inflate soft_preempt_count if the 129th (budget == 0)
-            // check mistakenly queried the gate before checking budget exhaustion.
-            trigger_at: 128,
-        };
-        let cfg = PreemptionConfig::new(Soft).with_gate(gate);
-        let rt = if is_mt {
-            Builder::new_multi_thread()
-                .worker_threads(1)
-                .preemption(cfg)
-                .build()
-                .unwrap()
-        } else {
-            Builder::new_current_thread()
-                .preemption(cfg)
-                .build()
-                .unwrap()
-        };
-
-        let metrics = rt.metrics();
-        let calls_in_task = Arc::clone(&calls);
-        let calls_after_extra = rt.block_on(async {
-            tokio::spawn(async move {
-                // Consume all 128 cooperative budget units in one poll, then
-                // probe one more `consume_budget()` (which hits budget == 0).
-                for _ in 0..128 {
-                    let fut = coop::consume_budget();
-                    tokio::pin!(fut);
-                    let waker = std::task::Waker::noop();
-                    let mut cx = std::task::Context::from_waker(waker);
-                    assert!(fut.as_mut().poll(&mut cx).is_ready());
-                }
-                let extra = coop::consume_budget();
-                tokio::pin!(extra);
-                let waker = std::task::Waker::noop();
-                let mut cx = std::task::Context::from_waker(waker);
-                assert!(extra.as_mut().poll(&mut cx).is_pending());
-                calls_in_task.load(Ordering::SeqCst)
-            })
-            .await
-            .unwrap()
-        });
-
-        assert_eq!(
-            calls_after_extra, 128,
-            "129th poll_proceed at budget == 0 must not step or reset Gate (is_mt={is_mt})"
-        );
-        assert_eq!(
-            resets.load(Ordering::SeqCst),
-            0,
-            "129th poll_proceed at budget == 0 must not trigger Gate::reset (is_mt={is_mt})"
-        );
-        #[cfg(target_has_atomic = "64")]
-        assert_eq!(
-            metrics.worker_soft_preempt_count(0),
-            0,
-            "plain 128-unit coop exhaustion must not inflate worker_soft_preempt_count (is_mt={is_mt})"
-        );
-    }
-}
-
-#[test]
 fn soft_sysmon_preemption_polls_driver_without_waiting_event_interval() {
-    // Huge `event_interval` (1000 ticks * 4ms = ~4s if driver polling waited
-    // for periodic maintenance) with 8 continuously busy cooperative tasks so
-    // the local run queue never empties.
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_time()
@@ -1841,22 +1339,11 @@ fn soft_sysmon_preemption_polls_driver_without_waiting_event_interval() {
     );
 }
 
-fn with_poll_demotion(cfg: PreemptionConfig, polls: usize) -> PreemptionConfig {
-    cfg.with_demotion(Controller::new(
-        SumMeter::new().with_sample(1_usize),
-        Threshold::fixed(polls, Action::Yield),
-    ))
-}
-
 #[test]
 fn soft_demotion_prioritizes_ready_tasks_over_demoted_hogs_multi_thread() {
-    let sig = Arc::new(Signal::new());
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
-        .preemption(with_poll_demotion(
-            PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)),
-            32,
-        ))
+        .preemption(PreemptionConfig::unmonitored(Duration::from_millis(50)))
         .build()
         .unwrap();
 
@@ -1865,9 +1352,6 @@ fn soft_demotion_prioritizes_ready_tasks_over_demoted_hogs_multi_thread() {
     rt.block_on(async {
         let (start_chain_tx, start_chain_rx) = tokio::sync::oneshot::channel::<()>();
 
-        // Spawn a chain of 6 short ready tasks linked by oneshots. Without a
-        // demoted queue, `short_2..short_6` would land behind the
-        // soft-yielded hogs in the FIFO queue.
         let mut prev_rx = start_chain_rx;
         let mut chain_handles = Vec::new();
         for label in ["s1", "s2", "s3", "s4", "s5", "s6"] {
@@ -1882,37 +1366,27 @@ fn soft_demotion_prioritizes_ready_tasks_over_demoted_hogs_multi_thread() {
             prev_rx = next_rx;
         }
 
-        // Let the chain tasks park on their oneshots before raising `sig`.
         for _ in 0..8 {
             task::yield_now().await;
         }
 
-        sig.request();
-
         let order_h1 = Arc::clone(&order);
         let order_h2 = Arc::clone(&order);
-        let sig_h2 = Arc::clone(&sig);
         let h1 = tokio::spawn(async move {
             order_h1.lock().unwrap().push("h1_start");
-            // 1st coop unit commits progress; 2nd observes `sig` and soft-demotes `h1`.
-            coop::consume_budget().await;
+            request_current_slot();
             coop::consume_budget().await;
             order_h1.lock().unwrap().push("h1_resume");
         });
         let h2 = tokio::spawn(async move {
             order_h2.lock().unwrap().push("h2_start");
-            // Wake the ready chain, then soft-demote `h2` as well.
             let _ = start_chain_tx.send(());
+            request_current_slot();
             coop::consume_budget().await;
-            coop::consume_budget().await;
-            sig_h2.clear();
             order_h2.lock().unwrap().push("h2_resume");
         });
 
-        // Wait for the chain tail, clearing `sig` once the chain finishes so
-        // `h1`/`h2` complete cleanly.
         let _ = prev_rx.await;
-        sig.clear();
         for h in chain_handles {
             h.await.unwrap();
         }
@@ -1939,12 +1413,8 @@ fn soft_demotion_prioritizes_ready_tasks_over_demoted_hogs_multi_thread() {
 #[test]
 fn soft_demotion_prioritizes_ready_tasks_and_respects_fairness_cap_current_thread() {
     // Part 1: ready wakeup chain runs completely ahead of soft-demoted tasks.
-    let sig = Arc::new(Signal::new());
     let rt = Builder::new_current_thread()
-        .preemption(with_poll_demotion(
-            PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)),
-            32,
-        ))
+        .preemption(PreemptionConfig::unmonitored(Duration::from_millis(50)))
         .build()
         .unwrap();
 
@@ -1969,25 +1439,23 @@ fn soft_demotion_prioritizes_ready_tasks_and_respects_fairness_cap_current_threa
             task::yield_now().await;
         }
 
-        sig.request();
         let order_h1 = Arc::clone(&order);
         let order_h2 = Arc::clone(&order);
         let h1 = tokio::spawn(async move {
             order_h1.lock().unwrap().push("h1_start");
-            coop::consume_budget().await;
+            request_current_slot();
             coop::consume_budget().await;
             order_h1.lock().unwrap().push("h1_resume");
         });
         let h2 = tokio::spawn(async move {
             order_h2.lock().unwrap().push("h2_start");
             let _ = start_chain_tx.send(());
-            coop::consume_budget().await;
+            request_current_slot();
             coop::consume_budget().await;
             order_h2.lock().unwrap().push("h2_resume");
         });
 
         let _ = prev_rx.await;
-        sig.clear();
         for h in chain_handles {
             h.await.unwrap();
         }
@@ -2006,15 +1474,14 @@ fn soft_demotion_prioritizes_ready_tasks_and_respects_fairness_cap_current_threa
         );
     }
 
-    // Part 2: a 2-poll demotion controller guarantees demoted spawned tasks AND
+    // Part 2: a tight DemotionBudget guarantees demoted spawned tasks AND
     // a demoted `block_on` root future are never starved by continuous ready
     // wakeups.
-    let sig2 = Arc::new(Signal::new());
     let rt2 = Builder::new_current_thread()
-        .preemption(with_poll_demotion(
-            PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig2)),
-            2,
-        ))
+        .preemption(
+            PreemptionConfig::unmonitored(Duration::from_millis(1))
+                .demotion_budget(tight_demotion_budget()),
+        )
         .build()
         .unwrap();
 
@@ -2033,11 +1500,9 @@ fn soft_demotion_prioritizes_ready_tasks_and_respects_fairness_cap_current_threa
         let hog_flag = Arc::clone(&hog_resumed);
         let root_flag = Arc::clone(&root_resumed);
         let turns_a = Arc::clone(&ping_turns);
-        let sig_a = Arc::clone(&sig2);
 
         let p1 = tokio::spawn(async move {
             while rx_a.recv().await.is_some() {
-                sig_a.clear();
                 let n = turns_a.fetch_add(1, Ordering::SeqCst) + 1;
                 if (hog_flag.load(Ordering::SeqCst) && root_flag.load(Ordering::SeqCst)) || n >= 100
                 {
@@ -2053,23 +1518,19 @@ fn soft_demotion_prioritizes_ready_tasks_and_respects_fairness_cap_current_threa
             }
         });
 
-        // Park p1/p2 on their channels.
         for _ in 0..4 {
             task::yield_now().await;
         }
 
         let hog_flag_h = Arc::clone(&hog_resumed);
         let hog = tokio::spawn(async move {
-            coop::consume_budget().await;
+            request_current_slot();
             coop::consume_budget().await;
             hog_flag_h.store(true, Ordering::SeqCst);
         });
 
-        // Raise signal so both the root future and `hog` soft-demote while
-        // `p1` <-> `p2` continuously generate ready work.
-        sig2.request();
         let _ = tx_a.send(());
-        coop::consume_budget().await;
+        request_current_slot();
         coop::consume_budget().await;
         root_resumed.store(true, Ordering::SeqCst);
 
@@ -2083,19 +1544,18 @@ fn soft_demotion_prioritizes_ready_tasks_and_respects_fairness_cap_current_threa
     let turns = ping_turns_out.load(Ordering::SeqCst);
     assert!(
         turns < 30,
-        "2-poll demotion controller should resume demoted hog & root promptly, took {turns} turns"
+        "tight DemotionBudget should resume demoted hog & root promptly, took {turns} turns"
     );
 }
 
 #[test]
 fn soft_demotion_fairness_cap_prevents_starvation_multi_thread() {
-    let sig = Arc::new(Signal::new());
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
-        .preemption(with_poll_demotion(
-            PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)),
-            2,
-        ))
+        .preemption(
+            PreemptionConfig::unmonitored(Duration::from_millis(1))
+                .demotion_budget(tight_demotion_budget()),
+        )
         .build()
         .unwrap();
 
@@ -2111,10 +1571,8 @@ fn soft_demotion_fairness_cap_prevents_starvation_multi_thread() {
 
         let hog_flag = Arc::clone(&hog_resumed);
         let turns_a = Arc::clone(&turns);
-        let sig_a = Arc::clone(&sig);
         let p1 = tokio::spawn(async move {
             while rx_a.recv().await.is_some() {
-                sig_a.clear();
                 let n = turns_a.fetch_add(1, Ordering::SeqCst) + 1;
                 if hog_flag.load(Ordering::SeqCst) || n >= 100 {
                     break;
@@ -2133,11 +1591,10 @@ fn soft_demotion_fairness_cap_prevents_starvation_multi_thread() {
             task::yield_now().await;
         }
 
-        sig.request();
         let hog_flag_h = Arc::clone(&hog_resumed);
         let hog = tokio::spawn(async move {
             let _ = tx_a.send(());
-            coop::consume_budget().await;
+            request_current_slot();
             coop::consume_budget().await;
             hog_flag_h.store(true, Ordering::SeqCst);
         });
@@ -2154,16 +1611,15 @@ fn soft_demotion_fairness_cap_prevents_starvation_multi_thread() {
     let t = turns_out.load(Ordering::SeqCst);
     assert!(
         t < 30,
-        "2-poll demotion controller must bound ready streak before resuming demoted task, got {t}"
+        "tight DemotionBudget must bound ready streak before resuming demoted task, got {t}"
     );
 }
 
 #[test]
 fn soft_demotion_tasks_are_stealable_by_idle_workers() {
-    let sig = Arc::new(Signal::new());
     let rt = Builder::new_multi_thread()
         .worker_threads(2)
-        .preemption(PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)))
+        .preemption(PreemptionConfig::unmonitored(Duration::from_millis(5)))
         .build()
         .unwrap();
 
@@ -2174,23 +1630,14 @@ fn soft_demotion_tasks_are_stealable_by_idle_workers() {
     let both_concurrent_out = Arc::clone(&both_concurrent);
 
     rt.block_on(async move {
-        sig.request();
         let active_after_demote = Arc::new(AtomicUsize::new(0));
-        let demoted_both = Arc::new(AtomicUsize::new(0));
 
         let spawn_demoted = || {
             let active = Arc::clone(&active_after_demote);
-            let demoted_both = Arc::clone(&demoted_both);
             let concurrent = Arc::clone(&both_concurrent);
-            let sig = Arc::clone(&sig);
             tokio::spawn(async move {
-                // Soft-demote into the shared `demoted` queue; only clear `sig`
-                // once both tasks have recorded their soft preemption.
+                request_current_slot();
                 coop::consume_budget().await;
-                coop::consume_budget().await;
-                if demoted_both.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
-                    sig.clear();
-                }
 
                 // Both tasks must be picked up and run concurrently across the
                 // 2 workers (proving demoted tasks remain stealable).
@@ -2236,9 +1683,7 @@ fn soft_demotion_drains_cleanly_on_shutdown() {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
         let handle = std::thread::spawn(move || {
-            let sig = Arc::new(Signal::new());
-            sig.request();
-            let cfg = PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig));
+            let cfg = PreemptionConfig::unmonitored(Duration::from_millis(5));
             let rt = if is_mt {
                 Builder::new_multi_thread()
                     .worker_threads(1)
@@ -2260,11 +1705,9 @@ fn soft_demotion_drains_cleanly_on_shutdown() {
                 let demoted_count = Arc::clone(&demoted_count);
                 rt.spawn(async move {
                     let _guard = guard;
-                    // First pass enters `demoted`; loop indefinitely so tasks
-                    // remain live in `demoted` / run queue until runtime drop.
                     let mut counted = false;
                     loop {
-                        coop::consume_budget().await;
+                        request_current_slot();
                         if !counted {
                             counted = true;
                             demoted_count.fetch_add(1, Ordering::SeqCst);
@@ -2281,8 +1724,6 @@ fn soft_demotion_drains_cleanly_on_shutdown() {
                     std::thread::yield_now();
                 }
             } else {
-                // Drive the current_thread runtime briefly so all 4 tasks hit
-                // `demoted`, then return from `block_on` while they sit queued.
                 rt.block_on(async {
                     for _ in 0..4 {
                         task::yield_now().await;
@@ -2307,10 +1748,6 @@ fn soft_demotion_drains_cleanly_on_shutdown() {
 
 #[test]
 fn soft_default_time_share_demotion_drains_many_short_tasks_ahead_of_hog() {
-    // Default demotion controller (self-calibrating 1:1 time share, no
-    // `.with_demotion(...)` call): once a CPU hog is soft-preempted after an
-    // ~8ms slice, a chain of 64 tiny ready tasks (well above the old 32-poll
-    // cap) completes before the demoted hog resumes.
     for is_mt in [false, true] {
         let cfg = soft_cfg(6);
         let rt = if is_mt {
@@ -2346,7 +1783,6 @@ fn soft_default_time_share_demotion_drains_many_short_tasks_ahead_of_hog() {
                 prev_rx = next_rx;
             }
 
-            // Park all 64 chain tasks on their oneshots.
             for _ in 0..8 {
                 task::yield_now().await;
             }
@@ -2354,19 +1790,13 @@ fn soft_default_time_share_demotion_drains_many_short_tasks_ahead_of_hog() {
             let done_for_hog = Arc::clone(&short_completed);
             let before_for_hog = Arc::clone(&short_before_hog_resume);
             let hog = tokio::spawn(async move {
-                // Wake the first task of the 64-task ready chain so work-aware
-                // Sysmon sees pending work, then spin until Sysmon signals soft
-                // preemption (~6-8ms) and soft-demote.
                 let _ = start_tx.send(());
                 let start = Instant::now();
-                while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_secs(2) {
+                while !is_requested() && start.elapsed() < Duration::from_secs(2) {
                     spin_for(Duration::from_millis(1));
                 }
-                assert!(
-                    CurrentSlot.is_requested(),
-                    "expected Sysmon soft preemption"
-                );
-                CurrentSlot.checkpoint().await;
+                assert!(is_requested(), "expected Sysmon soft preemption");
+                checkpoint().await;
                 before_for_hog.store(done_for_hog.load(Ordering::SeqCst), Ordering::SeqCst);
             });
 
@@ -2386,100 +1816,9 @@ fn soft_default_time_share_demotion_drains_many_short_tasks_ahead_of_hog() {
 }
 
 #[test]
-fn soft_demotion_composable_or_controller_and_context() {
-    let saw_context = Arc::new(AtomicBool::new(false));
-    let saw_ctx_probe = Arc::clone(&saw_context);
-
-    let by_time = Controller::new(
-        SumMeter::new().map_sample(ReadyPollSample::elapsed),
-        Threshold::fixed(Duration::from_secs(10), Action::Yield),
-    );
-    let by_polls = Controller::new(
-        SumMeter::new().with_sample(1_usize),
-        Threshold::fixed(3, Action::Yield),
-    )
-    .when(move |ctx: &DemotionContext| {
-        if ctx.has_preempted() && ctx.demoted() >= 1 && ctx.total() >= 1 {
-            saw_ctx_probe.store(true, Ordering::SeqCst);
-        }
-        true
-    });
-
-    let sig = Arc::new(Signal::new());
-    let rt = Builder::new_multi_thread()
-        .worker_threads(1)
-        .preemption(
-            PreemptionConfig::new(Soft)
-                .with_gate(Arc::clone(&sig))
-                .with_demotion(by_time.or(by_polls)),
-        )
-        .build()
-        .unwrap();
-
-    let hog_resumed = Arc::new(AtomicBool::new(false));
-    let turns = Arc::new(AtomicUsize::new(0));
-    let hog_resumed_out = Arc::clone(&hog_resumed);
-    let turns_out = Arc::clone(&turns);
-
-    rt.block_on(async move {
-        let (tx_a, mut rx_a) = mpsc::unbounded_channel::<()>();
-        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<()>();
-
-        let hog_flag = Arc::clone(&hog_resumed);
-        let turns_a = Arc::clone(&turns);
-        let sig_a = Arc::clone(&sig);
-        let p1 = tokio::spawn(async move {
-            while rx_a.recv().await.is_some() {
-                sig_a.clear();
-                let n = turns_a.fetch_add(1, Ordering::SeqCst) + 1;
-                if hog_flag.load(Ordering::SeqCst) || n >= 100 {
-                    break;
-                }
-                let _ = tx_b.send(());
-            }
-        });
-        let tx_a_p2 = tx_a.clone();
-        let p2 = tokio::spawn(async move {
-            while rx_b.recv().await.is_some() {
-                let _ = tx_a_p2.send(());
-            }
-        });
-
-        for _ in 0..4 {
-            task::yield_now().await;
-        }
-
-        sig.request();
-        let hog_flag_h = Arc::clone(&hog_resumed);
-        let hog = tokio::spawn(async move {
-            let _ = tx_a.send(());
-            coop::consume_budget().await;
-            coop::consume_budget().await;
-            hog_flag_h.store(true, Ordering::SeqCst);
-        });
-
-        hog.await.unwrap();
-        p1.await.unwrap();
-        p2.await.unwrap();
-    });
-
-    assert!(hog_resumed_out.load(Ordering::SeqCst));
-    assert!(
-        saw_context.load(Ordering::SeqCst),
-        "DemotionContext should expose waiting demoted tasks"
-    );
-    assert!(
-        turns_out.load(Ordering::SeqCst) < 30,
-        "composed `by_time.or(by_polls(3))` should force demoted hog promptly, got {} turns",
-        turns_out.load(Ordering::SeqCst)
-    );
-}
-
-#[test]
 fn soft_demoted_queue_depth_metric_tracks_demoted_backlog() {
     for is_mt in [false, true] {
-        let sig = Arc::new(Signal::new());
-        let cfg = with_poll_demotion(PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)), 8);
+        let cfg = PreemptionConfig::unmonitored(Duration::from_millis(50));
         let rt = if is_mt {
             Builder::new_multi_thread()
                 .worker_threads(1)
@@ -2503,23 +1842,19 @@ fn soft_demoted_queue_depth_metric_tracks_demoted_backlog() {
 
         rt.block_on(async move {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            let sig_obs = Arc::clone(&sig);
             let observer = tokio::spawn(async move {
                 let _ = rx.await;
-                sig_obs.clear();
                 let depth = metrics_clone.demoted_queue_depth();
                 observed_clone.store(depth, Ordering::SeqCst);
             });
 
-            // Let observer park on `rx` before raising `sig`.
             for _ in 0..4 {
                 task::yield_now().await;
             }
 
-            sig.request();
             let hog = tokio::spawn(async move {
                 let _ = tx.send(());
-                coop::consume_budget().await;
+                request_current_slot();
                 coop::consume_budget().await;
             });
 
@@ -2536,7 +1871,6 @@ fn soft_demoted_queue_depth_metric_tracks_demoted_backlog() {
         assert_eq!(metrics.worker_suspended_queue_depth(0), 0);
     }
 
-    // Plain runtime without preemption always reports 0.
     let plain_rt = Builder::new_current_thread().build().unwrap();
     assert_eq!(plain_rt.metrics().demoted_queue_depth(), 0);
     #[cfg(feature = "preempt-hard")]
@@ -2544,47 +1878,8 @@ fn soft_demoted_queue_depth_metric_tracks_demoted_backlog() {
 }
 
 #[test]
-fn exempt_does_not_step_or_latch_stateful_gate() {
-    let sig = Arc::new(Signal::new());
-    let rt = Builder::new_current_thread()
-        .preemption(PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)))
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
-        let sig_task = Arc::clone(&sig);
-        tokio::spawn(async move {
-            // Establish committed cooperative progress so `PollGate`'s
-            // `after_progress` path is active.
-            coop::consume_budget().await;
-
-            // Raise the gate while exempt, run a cooperative checkpoint inside
-            // the exempt region, then clear the gate before exiting exemption.
-            // `PollGate` must NOT have been latched while exempt.
-            tokio::runtime::preempt::exempt(|| {
-                sig_task.request();
-                assert!(coop::has_budget_remaining());
-                let waker = std::task::Waker::noop();
-                let mut cx = std::task::Context::from_waker(waker);
-                let mut fut = std::pin::pin!(coop::consume_budget());
-                assert!(fut.as_mut().poll(&mut cx).is_ready());
-                sig_task.clear();
-            });
-
-            assert!(
-                coop::has_budget_remaining(),
-                "exempt region must not latch PollGate"
-            );
-        })
-        .await
-        .unwrap();
-    });
-}
-
-#[test]
-fn accounting_clock_is_accessible_without_preempt_fair() {
-    let cfg = PreemptionConfig::soft(Duration::from_millis(5))
-        .with_accounting_clock(tokio::runtime::preempt::AccountingClock::ThreadCpu);
+fn clock_mode_is_accessible_without_preempt_fair() {
+    let cfg = PreemptionConfig::soft(Duration::from_millis(5)).clock_mode(ClockMode::ThreadCpu);
     let rt = Builder::new_current_thread()
         .preemption(cfg)
         .build()
@@ -2593,11 +1888,11 @@ fn accounting_clock_is_accessible_without_preempt_fair() {
 }
 
 #[test]
-fn block_in_place_clears_stale_lifo_hint_on_handoff() {
+fn block_in_place_clears_stale_local_work_on_handoff() {
     let registry = SlotRegistry::with_capacity(4);
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
-        .preemption(PreemptionConfig::new(Soft).with_registry(registry))
+        .preemption(PreemptionConfig::unmonitored(Duration::from_millis(5)).registry(registry))
         .build()
         .unwrap();
 
@@ -2608,33 +1903,29 @@ fn block_in_place_clears_stale_lifo_hint_on_handoff() {
                 let _ = tx.send(());
             });
 
-            let hint_before = tokio::runtime::preempt::slot::with_current(|slot| {
-                slot.expect("active worker slot").hint()
-            });
-            assert_ne!(
-                hint_before, 0,
-                "spawning sibling should populate LIFO hint bit before block_in_place"
+            let local_before = slot::with_current(|s| s.expect("active worker slot").has_local_work());
+            assert!(
+                local_before,
+                "spawning sibling should set local_work before block_in_place"
             );
 
-            let (hint_in_bip, hint_after_sibling) = task::block_in_place(|| {
-                let immediately = tokio::runtime::preempt::slot::with_current(|slot| {
-                    slot.expect("active worker slot").hint()
-                });
+            let (local_in_bip, local_after_sibling) = task::block_in_place(|| {
+                let immediately =
+                    slot::with_current(|s| s.expect("active worker slot").has_local_work());
                 rx.recv_timeout(Duration::from_secs(2))
                     .expect("replacement worker should run LIFO sibling");
-                let after = tokio::runtime::preempt::slot::with_current(|slot| {
-                    slot.expect("active worker slot").hint()
-                });
+                let after =
+                    slot::with_current(|s| s.expect("active worker slot").has_local_work());
                 (immediately, after)
             });
 
-            assert_eq!(
-                hint_in_bip, 0,
-                "before_core_handoff must clear HINT_LIFO on exiting worker slot"
+            assert!(
+                !local_in_bip,
+                "before_core_handoff must clear local_work on exiting worker slot"
             );
-            assert_eq!(
-                hint_after_sibling, 0,
-                "HINT_LIFO must stay clear after replacement worker drains LIFO slot"
+            assert!(
+                !local_after_sibling,
+                "local_work must stay clear after replacement worker drains LIFO slot"
             );
             sibling.await.unwrap();
         })
@@ -2699,11 +1990,11 @@ fn soft_preempted_yield_now_routes_to_demoted_queue_and_respects_unconstrained()
             let hog = tokio::spawn(async move {
                 let _ = start_tx.send(());
                 let start = Instant::now();
-                while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_secs(2) {
+                while !is_requested() && start.elapsed() < Duration::from_secs(2) {
                     spin_for(Duration::from_millis(1));
                 }
                 assert!(
-                    CurrentSlot.is_requested(),
+                    is_requested(),
                     "expected Sysmon soft preemption before yield_now (is_mt={is_mt})"
                 );
                 task::yield_now().await;
@@ -2727,49 +2018,39 @@ fn soft_preempted_yield_now_routes_to_demoted_queue_and_respects_unconstrained()
             "expected all 32 ready tasks to drain ahead of yield_now()-demoted hog (is_mt={is_mt})"
         );
 
-        // 2. Custom `Gate` (`Signal`) + `yield_now()` (without calling
-        // `coop::poll_proceed`) must latch and demote, while `unconstrained`
-        // must bypass demotion.
-        let sig = Arc::new(Signal::new());
-        let gate_rt = if is_mt {
+        // 2. Direct slot request + `yield_now()` demotes, while `unconstrained`
+        //    bypasses demotion.
+        let unmon_rt = if is_mt {
             Builder::new_multi_thread()
                 .worker_threads(1)
-                .preemption(with_poll_demotion(
-                    PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)),
-                    8,
-                ))
+                .preemption(PreemptionConfig::unmonitored(Duration::from_millis(50)))
                 .build()
                 .unwrap()
         } else {
             Builder::new_current_thread()
-                .preemption(with_poll_demotion(
-                    PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)),
-                    8,
-                ))
+                .preemption(PreemptionConfig::unmonitored(Duration::from_millis(50)))
                 .build()
                 .unwrap()
         };
-        let gate_metrics = gate_rt.metrics();
-        let gate_depth = Arc::new(AtomicUsize::new(0));
+        let unmon_metrics = unmon_rt.metrics();
+        let slot_depth = Arc::new(AtomicUsize::new(0));
         let unconstrained_depth = Arc::new(AtomicUsize::new(usize::MAX));
-        let gd_out = Arc::clone(&gate_depth);
+        let sd_out = Arc::clone(&slot_depth);
         let ud_out = Arc::clone(&unconstrained_depth);
 
-        gate_rt.block_on(async move {
+        unmon_rt.block_on(async move {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            let m = gate_metrics.clone();
-            let sig_obs = Arc::clone(&sig);
+            let m = unmon_metrics.clone();
             let obs = tokio::spawn(async move {
                 let _ = rx.await;
-                sig_obs.clear();
-                gate_depth.store(m.demoted_queue_depth(), Ordering::SeqCst);
+                slot_depth.store(m.demoted_queue_depth(), Ordering::SeqCst);
             });
             for _ in 0..4 {
                 task::yield_now().await;
             }
-            sig.request();
             let hog = tokio::spawn(async move {
                 let _ = tx.send(());
+                request_current_slot();
                 task::yield_now().await;
             });
             obs.await.unwrap();
@@ -2777,19 +2058,17 @@ fn soft_preempted_yield_now_routes_to_demoted_queue_and_respects_unconstrained()
 
             // `unconstrained` must NOT route `yield_now()` into `demoted`.
             let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
-            let m2 = gate_metrics.clone();
-            let sig_obs2 = Arc::clone(&sig);
+            let m2 = unmon_metrics.clone();
             let obs2 = tokio::spawn(async move {
                 let _ = rx2.await;
-                sig_obs2.clear();
                 unconstrained_depth.store(m2.demoted_queue_depth(), Ordering::SeqCst);
             });
             for _ in 0..4 {
                 task::yield_now().await;
             }
-            sig.request();
             let unc = tokio::spawn(async move {
                 let _ = tx2.send(());
+                request_current_slot();
                 task::unconstrained(task::yield_now()).await;
             });
             obs2.await.unwrap();
@@ -2797,8 +2076,8 @@ fn soft_preempted_yield_now_routes_to_demoted_queue_and_respects_unconstrained()
         });
 
         assert!(
-            gd_out.load(Ordering::SeqCst) >= 1,
-            "expected custom Signal gate to latch and demote yield_now() (is_mt={is_mt})"
+            sd_out.load(Ordering::SeqCst) >= 1,
+            "expected slot soft request to demote yield_now() (is_mt={is_mt})"
         );
         assert_eq!(
             ud_out.load(Ordering::SeqCst),
@@ -2837,10 +2116,10 @@ fn soft_preempted_root_future_yield_now_demotes_on_current_thread() {
 
         let _ = start_tx.send(());
         let start = Instant::now();
-        while !CurrentSlot.is_requested() && start.elapsed() < Duration::from_secs(2) {
+        while !is_requested() && start.elapsed() < Duration::from_secs(2) {
             spin_for(Duration::from_millis(1));
         }
-        assert!(CurrentSlot.is_requested(), "expected root soft preemption");
+        assert!(is_requested(), "expected root soft preemption");
         task::yield_now().await;
 
         let before = completed.load(Ordering::SeqCst);

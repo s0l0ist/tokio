@@ -15,14 +15,7 @@ mod bench {
     use criterion::{BenchmarkId, Criterion, Throughput};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::runtime::preempt::{
-        clock::WallClock,
-        meter::SumMeter,
-        monitor::{deliver, once, stage, Stage},
-        policy::{Action, Periodic, Policy, Threshold},
-        protocol::{Hard, Soft},
-        PreemptContext, PreemptionConfig,
-    };
+    use tokio::runtime::preempt::PreemptionConfig;
     use tokio::runtime::{Builder, Runtime};
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
@@ -69,36 +62,14 @@ mod bench {
 
     fn soft_config(soft_q: Duration) -> PreemptionConfig {
         let tick = (soft_q / 4).max(Duration::from_micros(200));
-        PreemptionConfig::new(Soft)
-            .with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                once(
-                    Threshold::fixed(soft_q, Action::Yield).when(PreemptContext::has_pending_work),
-                    deliver(Soft),
-                ),
-            )
-            .tick_interval(tick)
+        PreemptionConfig::soft(soft_q).tick_interval(tick)
     }
 
     fn hard_config(soft_q: Duration, hard_q: Duration) -> PreemptionConfig {
         let tick = (soft_q / 4).max(Duration::from_micros(200));
         let retry = (hard_q / 4).max(Duration::from_micros(200));
-        let soft_stage = once(
-            Threshold::fixed(soft_q, Action::Yield).when(PreemptContext::has_pending_work),
-            deliver(Soft),
-        );
-        let hard_stage = stage(
-            Periodic::after(hard_q, retry, Action::Yield).when(PreemptContext::has_pending_work),
-            deliver(Hard),
-        )
-        .only(Hard);
-        PreemptionConfig::new(Hard)
-            .with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                (soft_stage, hard_stage),
-            )
+        PreemptionConfig::staged(soft_q, hard_q)
+            .retry_interval(retry)
             .tick_interval(tick)
     }
 

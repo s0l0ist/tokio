@@ -19,16 +19,11 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::runtime::preempt::clock::WallClock;
-use tokio::runtime::preempt::defer;
-use tokio::runtime::preempt::meter::{Meter, SumMeter};
-use tokio::runtime::preempt::monitor::{deliver, deliver_fn, once, stage, Monitor, Stage};
-use tokio::runtime::preempt::policy::{Action, Controller, Periodic, Policy, Threshold};
-use tokio::runtime::preempt::protocol::{Hard, Signal, Soft};
 #[cfg(unix)]
 use tokio::runtime::preempt::PreemptSignal;
 use tokio::runtime::preempt::{
-    PcFilter, PreemptContext, SlotRegistry, StackConfig, StackSize, WorkerSample,
+    defer, slot, ClockMode, DemotionBudget, Monitor, PcFilter, PreemptAction, Schedule,
+    SlotRegistry, StackConfig, StackSize, WorkerSnapshot,
 };
 use tokio::runtime::{Builder, Handle, LocalOptions, PreemptionConfig};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -45,34 +40,24 @@ fn spin_for(dur: Duration) {
     std::hint::black_box(acc);
 }
 
-fn with_poll_demotion(cfg: PreemptionConfig, polls: usize) -> PreemptionConfig {
-    cfg.with_demotion(Controller::new(
-        SumMeter::new().with_sample(1_usize),
-        Threshold::fixed(polls, Action::Yield),
-    ))
+fn with_tight_demotion(cfg: PreemptionConfig) -> PreemptionConfig {
+    cfg.demotion_budget(
+        DemotionBudget::for_slice(Duration::from_millis(1))
+            .with_min_budget(Duration::ZERO)
+            .with_max_budget(Duration::ZERO),
+    )
+}
+
+fn request_current_slot() {
+    slot::with_current(|s| s.expect("active worker slot").request());
 }
 
 fn hard_cfg(soft_ms: u64, hard_ms: u64) -> PreemptionConfig {
-    let soft_stage = once(
-        Threshold::fixed(Duration::from_millis(soft_ms), Action::Yield)
-            .when(PreemptContext::has_pending_work),
-        deliver(Soft),
-    );
-    let retry = Duration::from_millis((hard_ms / 4).max(1));
-    let hard_stage = stage(
-        Periodic::after(Duration::from_millis(hard_ms), retry, Action::Yield)
-            .when(PreemptContext::has_pending_work),
-        deliver(Hard),
+    PreemptionConfig::staged(
+        Duration::from_millis(soft_ms),
+        Duration::from_millis(hard_ms),
     )
-    .only(Hard);
-
-    PreemptionConfig::new(Hard)
-        .with_monitor(
-            WallClock,
-            SumMeter::<Duration>::new(),
-            (soft_stage, hard_stage),
-        )
-        .tick_interval(Duration::from_millis(1))
+    .tick_interval(Duration::from_millis(1))
 }
 
 #[test]
@@ -185,8 +170,8 @@ fn hard_preempts_root_future_on_current_thread() {
 #[test]
 fn hard_preempts_two_competing_cpu_loops_alternating() {
     for is_mt in [true, false] {
-        // Deliberately no I/O or time driver enabled: tests that `suspended_tasks`
-        // is mirrored into `PreemptContext::queued_tasks()` so the second CPU
+        // Deliberately no I/O or time driver enabled: tests that suspended
+        // tasks are mirrored into `Slot::has_suspended()` so the second CPU
         // loop sees the first suspended loop as pending work and also gets
         // preempted.
         let rt = if is_mt {
@@ -427,7 +412,7 @@ fn hard_preserves_task_id_and_budget_across_suspensions() {
 #[test]
 fn hard_demotion_poll_cap_fairness() {
     for is_mt in [true, false] {
-        let cfg = with_poll_demotion(hard_cfg(2, 6), 4);
+        let cfg = with_tight_demotion(hard_cfg(2, 6));
         let rt = if is_mt {
             Builder::new_multi_thread()
                 .worker_threads(1)
@@ -1128,44 +1113,23 @@ fn hard_composable_monitors_and_backend_overrides() {
     let hard_hits = Arc::new(AtomicUsize::new(0));
     let hits_hook = Arc::clone(&hard_hits);
 
-    let soft_stage = once(
-        Threshold::fixed(Duration::from_millis(2), Action::Yield)
-            .when(PreemptContext::has_pending_work),
-        deliver(Soft),
-    );
-    let hard_stage = stage(
-        Periodic::after(
-            Duration::from_millis(6),
-            Duration::from_millis(2),
-            Action::Yield,
-        )
-        .when(PreemptContext::has_pending_work),
-        (
-            deliver(Hard),
-            deliver_fn(move |_, _| {
-                hits_hook.fetch_add(1, Ordering::Relaxed);
-            }),
-        ),
-    )
-    .only(Hard);
-
-    // Dual Wall + CPU WorkerSample monitor with explicit StackConfig,
-    // PcFilter, and Unix signal overrides.
-    let saw_cpu = Arc::new(AtomicBool::new(false));
-    let saw_cpu_hook = Arc::clone(&saw_cpu);
-    let sample_meter = SumMeter::<Duration>::new()
-        .map_sample(WorkerSample::wall)
-        .tee(SumMeter::<Duration>::new().map_sample(WorkerSample::cpu));
-    let dual_stage = (soft_stage, hard_stage).map_reading(move |(wall, cpu)| {
-        if cpu > Duration::ZERO {
-            saw_cpu_hook.store(true, Ordering::Relaxed);
-        }
-        wall
-    });
-
+    // Custom monitor closure with explicit StackConfig, PcFilter, and Unix
+    // signal overrides.
     let pc_filter = PcFilter::current().expect("current module PcFilter");
-    let cfg = PreemptionConfig::new(Hard)
-        .with_worker_sample_monitor(sample_meter, dual_stage)
+    let cfg = PreemptionConfig::hard(Duration::from_millis(6))
+        .custom_monitor(move |snap: WorkerSnapshot<'_>| {
+            if !snap.has_pending_work() {
+                return PreemptAction::NONE;
+            }
+            if snap.elapsed >= Duration::from_millis(6) {
+                hits_hook.fetch_add(1, Ordering::Relaxed);
+                PreemptAction::HARD
+            } else if !snap.soft_fired && snap.elapsed >= Duration::from_millis(2) {
+                PreemptAction::SOFT
+            } else {
+                PreemptAction::NONE
+            }
+        })
         .tick_interval(Duration::from_millis(1))
         .stack_config(
             StackConfig::new()
@@ -1209,26 +1173,10 @@ fn hard_composable_monitors_and_backend_overrides() {
         hard_hits.load(Ordering::Relaxed) >= 1,
         "hard delivery telemetry hook should fire"
     );
-    assert!(
-        saw_cpu.load(Ordering::Relaxed),
-        "WorkerSample CPU meter should observe non-zero CPU time"
-    );
 
-    // Also verify `with_cpu_monitor` on `Hard` works end-to-end.
-    let cpu_cfg = PreemptionConfig::new(Hard)
-        .with_cpu_monitor(
-            SumMeter::<Duration>::new(),
-            stage(
-                Periodic::after(
-                    Duration::from_millis(6),
-                    Duration::from_millis(2),
-                    Action::Yield,
-                )
-                .when(PreemptContext::has_pending_work),
-                deliver(Hard),
-            )
-            .only(Hard),
-        )
+    // Also verify `ClockMode::ThreadCpu` on `Hard` works end-to-end.
+    let cpu_cfg = PreemptionConfig::hard(Duration::from_millis(6))
+        .clock_mode(ClockMode::ThreadCpu)
         .tick_interval(Duration::from_millis(1));
 
     let rt_cpu = Builder::new_current_thread()
@@ -1262,28 +1210,14 @@ fn hard_composable_monitors_and_backend_overrides() {
 
 #[test]
 fn hard_backend_init_error_propagates_without_fallback() {
-    // 1. On Unix, an out-of-range signal number fails sigaction(EINVAL) during
-    // HardBackend::enter -> HardError::OsSetup(io::Error(InvalidInput)),
-    // propagating directly out of Builder::build() on MultiThread via
-    // Launch::launch's startup rendezvous (no silent fallback to Soft, no hang).
+    // 1. On Unix, an out-of-range signal number fails validation during
+    // Host::start -> HardError::OsSetup(io::Error(InvalidInput)),
+    // propagating directly out of Builder::build() on both MultiThread and
+    // CurrentThread (no silent fallback to Soft, no hang).
     #[cfg(unix)]
     {
         let bad_sig = PreemptSignal::from_raw(i32::MAX).expect("positive non-disallowed signal");
-        let cfg = PreemptionConfig::new(Hard)
-            .with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                stage(
-                    Periodic::after(
-                        Duration::from_millis(5),
-                        Duration::from_millis(2),
-                        Action::Yield,
-                    ),
-                    deliver(Hard),
-                )
-                .only(Hard),
-            )
-            .signal(bad_sig);
+        let cfg = PreemptionConfig::hard(Duration::from_millis(5)).signal(bad_sig);
 
         let err = Builder::new_multi_thread()
             .worker_threads(2)
@@ -1292,23 +1226,7 @@ fn hard_backend_init_error_propagates_without_fallback() {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
 
-        // On CurrentThread, RuntimeBackend::validate() likewise rejects the
-        // invalid signal synchronously in Builder::build() before block_on.
-        let ct_cfg = PreemptionConfig::new(Hard)
-            .with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                stage(
-                    Periodic::after(
-                        Duration::from_millis(5),
-                        Duration::from_millis(2),
-                        Action::Yield,
-                    ),
-                    deliver(Hard),
-                )
-                .only(Hard),
-            )
-            .signal(bad_sig);
+        let ct_cfg = PreemptionConfig::hard(Duration::from_millis(5)).signal(bad_sig);
 
         let ct_err = Builder::new_current_thread()
             .preemption(ct_cfg)
@@ -1381,7 +1299,7 @@ fn hard_backend_init_error_propagates_without_fallback() {
 #[test]
 fn hard_current_thread_root_yield_loop_does_not_starve_suspended_task() {
     let rt = Builder::new_current_thread()
-        .preemption(with_poll_demotion(hard_cfg(4, 8), 4))
+        .preemption(with_tight_demotion(hard_cfg(4, 8)))
         .build()
         .unwrap();
 
@@ -1477,7 +1395,13 @@ fn hard_current_thread_root_suspended_fairness_at_aligned_event_interval() {
     let t = std::thread::spawn(move || {
         let rt = Builder::new_current_thread()
             .event_interval(66)
-            .preemption(with_poll_demotion(hard_cfg(2, 6), 32))
+            .preemption(
+                hard_cfg(2, 6).demotion_budget(
+                    DemotionBudget::for_slice(Duration::from_millis(2))
+                        .with_min_budget(Duration::from_millis(2))
+                        .with_max_budget(Duration::from_millis(2)),
+                ),
+            )
             .build()
             .unwrap();
         #[cfg(target_has_atomic = "64")]
@@ -1672,19 +1596,7 @@ fn hard_block_in_place_enter_guards_and_local_set_schedule_defer_preemption() {
 fn hard_only_stage_preempts_without_soft_stage() {
     for is_mt in [true, false] {
         // Explicit hard-only monitor: no Soft stage composed at all.
-        let hard_only = stage(
-            Periodic::after(
-                Duration::from_millis(6),
-                Duration::from_millis(2),
-                Action::Yield,
-            )
-            .when(PreemptContext::has_pending_work),
-            deliver(Hard),
-        )
-        .only(Hard);
-
-        let cfg = PreemptionConfig::new(Hard)
-            .with_monitor(WallClock, SumMeter::<Duration>::new(), hard_only)
+        let cfg = PreemptionConfig::hard(Duration::from_millis(6))
             .tick_interval(Duration::from_millis(1));
 
         let rt = if is_mt {
@@ -1744,25 +1656,9 @@ fn hard_only_stage_preempts_without_soft_stage() {
 }
 
 #[test]
-fn hard_monitor_composes_with_custom_signal_gate() {
-    let signal = Arc::new(Signal::new());
-    let sig_for_gate = Arc::clone(&signal);
-
-    let hard_only = stage(
-        Periodic::after(
-            Duration::from_millis(8),
-            Duration::from_millis(2),
-            Action::Yield,
-        )
-        .when(PreemptContext::has_pending_work),
-        deliver(Hard),
-    )
-    .only(Hard);
-
-    // Compose an in-thread Signal gate with a hard-only Sysmon monitor.
-    let cfg = PreemptionConfig::new(Hard)
-        .with_gate(sig_for_gate)
-        .with_monitor(WallClock, SumMeter::<Duration>::new(), hard_only)
+fn hard_monitor_composes_with_soft_slot_request() {
+    // Hard-only Sysmon monitor alongside explicit cooperative slot requests.
+    let cfg = PreemptionConfig::hard(Duration::from_millis(8))
         .tick_interval(Duration::from_millis(1));
 
     let rt = Builder::new_multi_thread()
@@ -1773,17 +1669,15 @@ fn hard_monitor_composes_with_custom_signal_gate() {
     #[cfg(target_has_atomic = "64")]
     let metrics = rt.metrics();
 
-    // 1. Signal gate handles cooperative yields immediately (0ms spin).
-    signal.request();
+    // 1. Explicit soft slot request handles cooperative yields immediately (0ms spin).
     let soft_interleaved = Arc::new(AtomicBool::new(false));
     let soft_a_done = Arc::new(AtomicBool::new(false));
-    let sig_clear = Arc::clone(&signal);
     rt.block_on(async {
         let done_a = Arc::clone(&soft_a_done);
         let done_b = Arc::clone(&soft_a_done);
         let flag = Arc::clone(&soft_interleaved);
-        let sig_for_b = Arc::clone(&sig_clear);
         let a = tokio::spawn(async move {
+            request_current_slot();
             for _ in 0..24 {
                 coop::consume_budget().await;
             }
@@ -1793,14 +1687,13 @@ fn hard_monitor_composes_with_custom_signal_gate() {
             if !done_b.load(Ordering::SeqCst) {
                 flag.store(true, Ordering::SeqCst);
             }
-            sig_for_b.clear();
         });
         a.await.unwrap();
         b.await.unwrap();
     });
     assert!(soft_interleaved.load(Ordering::SeqCst));
 
-    // 2. With signal cleared, hard-only Sysmon still preempts a CPU loop.
+    // 2. Without soft requests, hard-only Sysmon still preempts a CPU loop.
     let hard_interleaved = Arc::new(AtomicBool::new(false));
     let hard_a_done = Arc::new(AtomicBool::new(false));
     rt.block_on(async {
@@ -1833,7 +1726,10 @@ fn hard_monitor_composes_with_custom_signal_gate() {
 fn external_slot_registry_drives_hard_preemption_without_tokio_sysmon() {
     let registry = SlotRegistry::with_capacity(2);
     let rt = Builder::new_current_thread()
-        .preemption(PreemptionConfig::new(Hard).with_registry(registry.clone()))
+        .preemption(
+            PreemptionConfig::unmonitored_hard(Duration::from_millis(6))
+                .registry(registry.clone()),
+        )
         .build()
         .unwrap();
 
@@ -1841,18 +1737,7 @@ fn external_slot_registry_drives_hard_preemption_without_tokio_sysmon() {
     let stop_mon = Arc::clone(&stop);
     let mon_registry = registry.clone();
     let monitor_thread = std::thread::spawn(move || {
-        let mut monitor = Monitor::dynamic(
-            SumMeter::<Duration>::new(),
-            stage(
-                Periodic::after(
-                    Duration::from_millis(6),
-                    Duration::from_millis(2),
-                    Action::Yield,
-                ),
-                deliver(Hard),
-            )
-            .only(Hard),
-        );
+        let mut monitor = Monitor::new(Schedule::hard(Duration::from_millis(6)));
         let mut deliveries = 0usize;
         let mut last = Instant::now();
         while !stop_mon.load(Ordering::Acquire) {
@@ -1860,7 +1745,7 @@ fn external_slot_registry_drives_hard_preemption_without_tokio_sysmon() {
             let now = Instant::now();
             let dt = now.saturating_duration_since(last);
             last = now;
-            deliveries += monitor.tick(&mon_registry, dt, ());
+            deliveries += monitor.tick_registry(&mon_registry, dt, ClockMode::Wall, true);
         }
         deliveries
     });
@@ -2064,7 +1949,7 @@ fn hard_mpsc_send_try_recv_and_tx_drop_stress_no_deadlock() {
 #[test]
 fn hard_current_thread_single_poll_demotion_does_not_starve_spawned_tasks() {
     let rt = Builder::new_current_thread()
-        .preemption(with_poll_demotion(hard_cfg(2, 4), 1))
+        .preemption(with_tight_demotion(hard_cfg(2, 4)))
         .build()
         .unwrap();
 
@@ -2153,14 +2038,13 @@ fn hard_current_thread_metrics_flush_and_unhandled_panic_during_drain() {
     //    `WorkerMetrics` when `block_on` returns.
     #[cfg(target_has_atomic = "64")]
     {
-        let sig = Arc::new(Signal::new());
-        sig.request();
         let rt = Builder::new_current_thread()
-            .preemption(PreemptionConfig::new(Soft).with_gate(Arc::clone(&sig)))
+            .preemption(PreemptionConfig::unmonitored(Duration::from_millis(5)))
             .build()
             .unwrap();
         let metrics = rt.metrics();
         rt.block_on(async {
+            request_current_slot();
             coop::consume_budget().await;
             coop::consume_budget().await;
         });
@@ -2243,8 +2127,7 @@ fn hard_suspended_spinner_does_not_starve_soft_demoted_task() {
     for is_mt in [false, true] {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let t = std::thread::spawn(move || {
-            let sig = Arc::new(Signal::new());
-            let cfg = hard_cfg(1, 3).with_gate(Arc::clone(&sig));
+            let cfg = hard_cfg(1, 3);
             let rt = if is_mt {
                 Builder::new_multi_thread()
                     .worker_threads(1)
@@ -2267,16 +2150,14 @@ fn hard_suspended_spinner_does_not_starve_soft_demoted_task() {
                     }
                 });
 
-                // Raise `sig` so `soft_task` soft-demotes into `demoted`
-                // while `spinner` continuously re-enters `SuspendedQueue`
-                // and ready queues become empty.
-                sig.request();
+                // Request soft preemption inside `soft_task` so it soft-demotes
+                // into `demoted` while `spinner` continuously re-enters
+                // `SuspendedQueue` and ready queues become empty.
                 let stop_soft = Arc::clone(&stop);
-                let sig_soft = Arc::clone(&sig);
                 let soft_task = tokio::spawn(async move {
+                    request_current_slot();
                     coop::consume_budget().await;
                     coop::consume_budget().await;
-                    sig_soft.clear();
                     stop_soft.store(true, Ordering::Release);
                 });
 

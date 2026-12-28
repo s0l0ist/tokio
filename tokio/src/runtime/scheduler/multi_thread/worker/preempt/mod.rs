@@ -1,14 +1,18 @@
 //! Preemption support for the `multi_thread` worker scheduler.
 
 mod context;
-mod driver;
-mod lifo;
-mod runner;
+mod run;
 mod shared;
+cfg_preempt_hard! {
+    mod startup;
+}
 
-pub(in super::super) type SharedPreempt =
-    crate::runtime::preempt::PreemptRuntime<crate::loom::sync::Arc<super::Handle>>;
+use super::Handle;
+use crate::loom::sync::Arc;
 
-pub(super) use crate::runtime::preempt::{StartupHandshake, StartupToken};
-pub(super) use context::{block_in_place_guard, ContextPreempt};
-pub(super) use lifo::LifoSlot;
+pub(super) type SharedPreempt = crate::runtime::preempt::PreemptRuntime<Arc<Handle>>;
+
+pub(super) use self::context::{block_in_place_scope, sync_local_work, ContextPreempt};
+cfg_preempt_hard! {
+    pub(super) use self::startup::launch_hard;
+}

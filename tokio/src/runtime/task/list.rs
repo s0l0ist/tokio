@@ -16,10 +16,6 @@ use crate::loom::sync::atomic::{AtomicBool, Ordering};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 
-cfg_preempt_fair! {
-    mod fair;
-}
-
 // The id from the module below is used to verify whether a given task is stored
 // in this OwnedTasks, or some other task. The counter starts at one so we can
 // use `None` for tasks not owned by any list.
@@ -136,6 +132,10 @@ impl<S: 'static> OwnedTasks<S> {
             // safety: We just created the task, so we have exclusive access
             // to the field.
             task.header().set_owner_id(self.id);
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            if let Some(group) = crate::runtime::preempt::task_group::take_pending_spawn_group() {
+                task.header().fair.set_group(group);
+            }
         }
 
         let shard = self.list.lock_shard(&task);
@@ -278,6 +278,10 @@ impl<S: 'static> LocalOwnedTasks<S> {
             // safety: We just created the task, so we have exclusive access
             // to the field.
             task.header().set_owner_id(self.id);
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            if let Some(group) = crate::runtime::preempt::task_group::take_pending_spawn_group() {
+                task.header().fair.set_group(group);
+            }
         }
 
         if self.is_closed() {

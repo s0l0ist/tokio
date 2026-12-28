@@ -194,8 +194,8 @@ pub(crate) struct Header {
     /// The last time this task was scheduled. Used to measure schedule latency.
     pub(super) scheduled_at: UnsafeCell<ScheduleLatencyInstant>,
 
-    /// Optional fair-scheduling metadata (`TaskGroupSlot` + sticky `MlfqScore`;
-    /// zero-sized when `feature = "preempt-fair"` is disabled).
+    /// Optional fair-scheduling metadata (`TaskGroupSlot` + sticky `MlfqScore`).
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
     pub(super) fair: super::fair::HeaderFair,
 }
 
@@ -254,6 +254,7 @@ impl<T: Future, S: Schedule> Cell<T, S> {
                 #[cfg(all(tokio_unstable, feature = "tracing"))]
                 tracing_id,
                 scheduled_at: UnsafeCell::new(ScheduleLatencyInstant::new(None)),
+                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
                 fair: super::fair::HeaderFair::new(),
             }
         }
@@ -379,8 +380,13 @@ impl<T: Future, S: Schedule> Core<T, S> {
                 // Safety: The caller ensures the future is pinned.
                 let future = unsafe { Pin::new_unchecked(future) };
 
-                let _guard = TaskIdGuard::enter(self.task_id);
-                future.poll(&mut cx)
+                crate::loom::preempt::tls::run_scoped(
+                    || context::set_current_task_id(Some(self.task_id)),
+                    |prev| {
+                        context::set_current_task_id(prev);
+                    },
+                    || crate::loom::preempt::defer::poll_future(future, &mut cx),
+                )
             })
         };
 

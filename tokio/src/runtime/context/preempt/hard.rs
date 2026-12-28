@@ -1,5 +1,5 @@
 cfg_preempt_hard! {
-    use super::super::{PollContext, CONTEXT};
+    use super::super::{Context, CONTEXT};
 
     use crate::runtime::task::Id;
     use crate::task::coop;
@@ -12,15 +12,15 @@ cfg_preempt_hard! {
         const EMPTY_TRACE: SavedTrace = trace::SavedTrace::EMPTY;
 
         fn has_active_trace() -> bool {
-            CONTEXT.try_with(|ctx| ctx.poll.trace.is_active()).unwrap_or(false)
+            CONTEXT.try_with(|ctx| ctx.trace.is_active()).unwrap_or(false)
         }
 
-        fn save_trace(poll: &PollContext) -> SavedTrace {
-            poll.trace.save_and_reset()
+        fn save_trace(ctx: &Context) -> SavedTrace {
+            ctx.trace.save_and_reset()
         }
 
-        fn restore_trace(poll: &PollContext, saved: SavedTrace) {
-            poll.trace.restore(saved);
+        fn restore_trace(ctx: &Context, saved: SavedTrace) {
+            ctx.trace.restore(saved);
         }
     }
 
@@ -34,36 +34,41 @@ cfg_preempt_hard! {
             false
         }
 
-        fn save_trace(_poll: &PollContext) -> SavedTrace {
+        fn save_trace(_ctx: &Context) -> SavedTrace {
             EMPTY_TRACE
         }
 
-        fn restore_trace(_poll: &PollContext, _saved: SavedTrace) {}
+        fn restore_trace(_ctx: &Context, _saved: SavedTrace) {}
     }
 
-    /// Defers hard preemption when `block_on` is entered inside an outer
+    /// Returns `true` when `block_on` is entered inside an outer
     /// `tokio::task_local!` `sync_scope` or active `taskdump` trace so
-    /// `save_and_reset` never steals or clobbers TLS frames pinned above
-    /// `block_on` on the caller stack.
-    pub(crate) fn defer_outer_tls() -> crate::loom::preempt::defer::OptionalDeferGuard {
-        crate::loom::preempt::defer::optional_guard(
-            !preempt::tls::ScopeStack::is_empty() || has_active_trace(),
-        )
+    /// `current_thread::block_on` runs in cooperative (`SoftMode`) mode with
+    /// hard preemption deferred and never disturbs caller-stack TLS frames.
+    pub(crate) fn has_outer_tls() -> bool {
+        !preempt::tls::ScopeStack::is_empty() || has_active_trace()
     }
 
     /// Replaces the poll-scoped `hard_suspended` flag in TLS, returning the
     /// previous value (or `false` if TLS is unavailable).
-    #[cfg_attr(not(feature = "preempt-fair"), allow(dead_code))]
+    #[cfg(feature = "preempt-fair")]
     #[inline]
     pub(crate) fn replace_poll_hard_suspended(val: bool) -> bool {
         CONTEXT
-            .try_with(|ctx| ctx.poll.hard_suspended.replace(val))
+            .try_with(|ctx| ctx.hard_suspended.replace(val))
             .unwrap_or(false)
     }
 
-    /// Snapshot of poll-scoped fields of [`PollContext`] captured when a task
-    /// is hard-suspended and restored when it is resumed.
-    #[derive(Clone, Copy, Debug)]
+    #[cfg(not(feature = "preempt-fair"))]
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn replace_poll_hard_suspended(_val: bool) -> bool {
+        false
+    }
+
+    /// Move-only snapshot of poll-scoped fields of [`Context`] captured when a
+    /// task is hard-suspended and restored when it is resumed.
+    #[derive(Debug)]
     pub(crate) struct SavedTokioTaskTls {
         budget: coop::Budget,
         task_id: Option<Id>,
@@ -72,16 +77,24 @@ cfg_preempt_hard! {
         trace: SavedTrace,
     }
 
-    impl PollContext {
-        fn save_and_reset(&self) -> SavedTokioTaskTls {
-            // Exhaustive destructure of `PollContext`: adding any poll-scoped
-            // TLS field to `PollContext` fails compilation here until it is
-            // explicitly saved and reset across hard-preempted tasks.
+    impl Context {
+        fn save_and_reset_poll_tls(&self) -> SavedTokioTaskTls {
+            // Exhaustive destructure of `Context`: any field added to
+            // `Context` (including upstream Tokio merges) fails compilation
+            // here until explicitly classified as worker-scoped (`_`) or
+            // poll-scoped (saved and reset across hard-preempted tasks).
             let Self {
+                thread_id: _,
+                current: _,
+                scheduler: _,
+                runtime: _,
+                rng: _,
+                preempt: _,
                 budget,
                 current_task_id,
                 #[cfg(feature = "preempt-fair")]
                 current_task_group,
+                #[cfg(feature = "preempt-fair")]
                 hard_suspended,
                 #[cfg(all(
                     feature = "taskdump",
@@ -96,6 +109,7 @@ cfg_preempt_hard! {
                 trace: _,
             } = self;
 
+            #[cfg(feature = "preempt-fair")]
             hard_suspended.set(false);
 
             SavedTokioTaskTls {
@@ -107,12 +121,19 @@ cfg_preempt_hard! {
             }
         }
 
-        fn restore(&self, saved: SavedTokioTaskTls) {
+        fn restore_poll_tls(&self, saved: SavedTokioTaskTls) {
             let Self {
+                thread_id: _,
+                current: _,
+                scheduler: _,
+                runtime: _,
+                rng: _,
+                preempt: _,
                 budget,
                 current_task_id,
                 #[cfg(feature = "preempt-fair")]
                 current_task_group,
+                #[cfg(feature = "preempt-fair")]
                 hard_suspended,
                 #[cfg(all(
                     feature = "taskdump",
@@ -130,18 +151,20 @@ cfg_preempt_hard! {
             budget.set(saved.budget);
             current_task_id.set(saved.task_id);
             #[cfg(feature = "preempt-fair")]
-            current_task_group.set(saved.task_group);
-            // Any task restored through `restore_task_tls` was hard-suspended
-            // during this poll slice; mark `hard_suspended` so `PollGuard`
-            // observes it on poll exit.
-            hard_suspended.set(true);
+            {
+                current_task_group.set(saved.task_group);
+                // Any task restored through `restore_task_tls` was
+                // hard-suspended during this poll slice; mark `hard_suspended`
+                // so `PollGuard` observes it on poll exit.
+                hard_suspended.set(true);
+            }
             restore_trace(self, saved.trace);
         }
     }
 
     pub(crate) fn save_and_reset_task_tls() -> SavedTokioTaskTls {
         CONTEXT
-            .try_with(|ctx| ctx.poll.save_and_reset())
+            .try_with(Context::save_and_reset_poll_tls)
             .unwrap_or(SavedTokioTaskTls {
                 budget: coop::Budget::unconstrained(),
                 task_id: None,
@@ -152,15 +175,11 @@ cfg_preempt_hard! {
     }
 
     pub(crate) fn restore_task_tls(saved: SavedTokioTaskTls) {
-        let _ = CONTEXT.try_with(|ctx| ctx.poll.restore(saved));
+        let _ = CONTEXT.try_with(|ctx| ctx.restore_poll_tls(saved));
     }
 }
 
 cfg_not_preempt_hard! {
-    pub(crate) fn defer_outer_tls() -> crate::loom::preempt::defer::OptionalDeferGuard {
-        crate::loom::preempt::defer::OptionalDeferGuard::none()
-    }
-
     #[cfg_attr(not(feature = "preempt-fair"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn replace_poll_hard_suspended(_val: bool) -> bool {

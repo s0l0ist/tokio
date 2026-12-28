@@ -11,7 +11,20 @@ use crate::runtime::preempt::task_group::{TaskGroupInner, TaskGroupSlot};
 
 use preempt_sched::mlfq::{MlfqConfig, MlfqScore};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Monotonic flag latched to `true` the first time any [`TaskGroup`] is
+/// created in this process so ungrouped tasks on runtimes without `TaskGroup`s
+/// skip even the TLS check in [`enter_task_group`].
+static HAS_ANY_TASK_GROUP: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(in crate::runtime) fn note_task_group_created() {
+    if !HAS_ANY_TASK_GROUP.load(Ordering::Relaxed) {
+        HAS_ANY_TASK_GROUP.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Fair-scheduling metadata embedded in `task::Header`.
 pub(super) struct HeaderFair {
@@ -74,23 +87,6 @@ impl HeaderFair {
     }
 }
 
-/// Cloned optional `TaskGroupInner` handle carried across a poll or inside a
-/// hard-suspended entry.
-#[derive(Clone, Default)]
-pub(in super::super) struct GroupHandle(Option<Arc<TaskGroupInner>>);
-
-impl GroupHandle {
-    #[inline]
-    pub(in super::super) fn from_arc(group: Option<&Arc<TaskGroupInner>>) -> Self {
-        Self(group.cloned())
-    }
-
-    #[inline]
-    pub(in super::super) fn as_arc(&self) -> Option<&Arc<TaskGroupInner>> {
-        self.0.as_ref()
-    }
-}
-
 struct TaskGroupGuard {
     prev: Option<*const TaskGroupInner>,
 }
@@ -106,7 +102,9 @@ impl Drop for TaskGroupGuard {
 #[inline]
 fn enter_task_group(header: &Header) -> Option<TaskGroupGuard> {
     let next = header.fair.group().map(Arc::as_ptr);
-    if next.is_none() && !context::has_current_task_group() {
+    if next.is_none()
+        && (!HAS_ANY_TASK_GROUP.load(Ordering::Relaxed) || !context::has_current_task_group())
+    {
         return None;
     }
     // SAFETY: When `next` is `Some(ptr)`, `header` (and its `TaskGroupSlot`)
@@ -119,8 +117,10 @@ fn enter_task_group(header: &Header) -> Option<TaskGroupGuard> {
 }
 
 pub(super) struct MlfqStart {
+    preempt_enabled: bool,
     start: Option<Instant>,
     hard_suspended: bool,
+    unconstrained_pending: bool,
 }
 
 impl MlfqStart {
@@ -131,35 +131,58 @@ impl MlfqStart {
 }
 
 /// Poll-scoped RAII guard managing `TaskGroup` TLS, hard-suspension tracking,
-/// and sticky MLFQ poll timing.
+/// and sticky MLFQ poll timing. When preemption is not configured on the
+/// scheduler (and no `TaskGroup` has been created), entering and exiting this
+/// guard performs zero TLS lookups.
 pub(super) struct PollGuard {
     group_guard: Option<TaskGroupGuard>,
+    preempt_enabled: bool,
     mlfq_start: Option<Instant>,
     prev_hard_suspended: bool,
+    prev_unconstrained_pending: bool,
 }
 
 impl PollGuard {
     #[inline]
-    pub(super) fn enter(header: &Header) -> Self {
+    pub(super) fn enter(header: &Header, preempt_enabled: bool) -> Self {
         let group_guard = enter_task_group(header);
-        let mlfq_start = header.fair.is_cpu_bound().then(Instant::now);
-        let prev_hard_suspended = context::replace_poll_hard_suspended(false);
+        let (mlfq_start, prev_hard_suspended, prev_unconstrained_pending) = if preempt_enabled {
+            (
+                header.fair.is_cpu_bound().then(Instant::now),
+                context::replace_poll_hard_suspended(false),
+                context::replace_poll_unconstrained_pending(false),
+            )
+        } else {
+            (None, false, false)
+        };
         Self {
             group_guard,
+            preempt_enabled,
             mlfq_start,
             prev_hard_suspended,
+            prev_unconstrained_pending,
         }
     }
 
     #[inline]
     pub(super) fn exit_poll(mut self) -> MlfqStart {
         drop(self.group_guard.take());
-        let hard_suspended = context::replace_poll_hard_suspended(self.prev_hard_suspended);
+        let (hard_suspended, unconstrained_pending) = if self.preempt_enabled {
+            (
+                context::replace_poll_hard_suspended(self.prev_hard_suspended),
+                context::replace_poll_unconstrained_pending(self.prev_unconstrained_pending),
+            )
+        } else {
+            (false, false)
+        };
+        let preempt_enabled = self.preempt_enabled;
         let start = self.mlfq_start;
         std::mem::forget(self);
         MlfqStart {
+            preempt_enabled,
             start,
             hard_suspended,
+            unconstrained_pending,
         }
     }
 }
@@ -167,13 +190,21 @@ impl PollGuard {
 impl Drop for PollGuard {
     #[inline]
     fn drop(&mut self) {
-        context::replace_poll_hard_suspended(self.prev_hard_suspended);
+        if self.preempt_enabled {
+            context::replace_poll_hard_suspended(self.prev_hard_suspended);
+            context::replace_poll_unconstrained_pending(self.prev_unconstrained_pending);
+        }
     }
 }
 
 #[inline]
 pub(super) fn on_pending<S: Schedule>(header: &Header, scheduler: &S, start: MlfqStart) {
-    if crate::task::coop::was_preempted() || start.was_hard_suspended() {
+    if !start.preempt_enabled {
+        return;
+    }
+    if (!start.unconstrained_pending && crate::task::coop::was_preempted())
+        || start.was_hard_suspended()
+    {
         header.fair.mark_cpu_bound();
     } else if let Some(start) = start.start {
         let fast_threshold = scheduler.fast_poll_threshold();

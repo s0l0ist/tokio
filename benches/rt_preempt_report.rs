@@ -20,12 +20,7 @@ mod report {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::runtime::preempt::{
-        clock::WallClock,
-        meter::{Meter, SumMeter},
-        monitor::{deliver, once, stage, Stage},
-        policy::{Action, Controller, Periodic, Policy, Threshold},
-        protocol::{Hard, Signal, Soft},
-        PreemptContext, PreemptionConfig,
+        ClockMode, Monitor, PreemptAction, PreemptionConfig, SlotRegistry, WorkerSnapshot,
     };
     use tokio::runtime::{Builder, Runtime};
     use tokio::sync::mpsc;
@@ -197,18 +192,13 @@ mod report {
 
     const REPORT_QUANTUM: Duration = Duration::from_millis(1);
 
-    fn gate_controller_config() -> PreemptionConfig {
-        let controller = Controller::new(
-            SumMeter::new().with_sample(1_u32),
-            Threshold::fixed(4, Action::Yield),
-        );
-        PreemptionConfig::new(Soft).with_gate(controller)
-    }
-
     fn standard_configs() -> Vec<(&'static str, Option<PreemptionConfig>)> {
         vec![
             ("disabled", None),
-            ("gate (Controller(4))", Some(gate_controller_config())),
+            (
+                "unmonitored",
+                Some(PreemptionConfig::unmonitored(REPORT_QUANTUM)),
+            ),
             ("soft (1ms)", Some(soft_sysmon_config(REPORT_QUANTUM))),
             ("hard (1ms)", Some(hard_only_config(REPORT_QUANTUM, true))),
         ]
@@ -216,56 +206,34 @@ mod report {
 
     fn soft_sysmon_config(soft_q: Duration) -> PreemptionConfig {
         let tick = (soft_q / 4).max(Duration::from_micros(200));
-        PreemptionConfig::new(Soft)
-            .with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                once(
-                    Threshold::fixed(soft_q, Action::Yield).when(PreemptContext::has_pending_work),
-                    deliver(Soft),
-                ),
-            )
-            .tick_interval(tick)
+        PreemptionConfig::soft(soft_q).tick_interval(tick)
     }
 
     fn hard_tiered_config(soft_q: Duration, hard_q: Duration) -> PreemptionConfig {
         let tick = (soft_q / 4).max(Duration::from_micros(200));
         let retry = (hard_q / 4).max(Duration::from_micros(200));
-        let soft_stage = once(
-            Threshold::fixed(soft_q, Action::Yield).when(PreemptContext::has_pending_work),
-            deliver(Soft),
-        );
-        let hard_stage = stage(
-            Periodic::after(hard_q, retry, Action::Yield).when(PreemptContext::has_pending_work),
-            deliver(Hard),
-        )
-        .only(Hard);
-        PreemptionConfig::new(Hard)
-            .with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                (soft_stage, hard_stage),
-            )
+        PreemptionConfig::staged(soft_q, hard_q)
+            .retry_interval(retry)
             .tick_interval(tick)
     }
 
     fn hard_only_config(hard_q: Duration, work_aware: bool) -> PreemptionConfig {
         let tick = (hard_q / 4).max(Duration::from_micros(200));
         let retry = (hard_q / 4).max(Duration::from_micros(200));
-        let policy = Periodic::after(hard_q, retry, Action::Yield);
-        let cfg = PreemptionConfig::new(Hard).tick_interval(tick);
         if work_aware {
-            cfg.with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                stage(policy.when(PreemptContext::has_pending_work), deliver(Hard)).only(Hard),
-            )
+            PreemptionConfig::hard(hard_q)
+                .retry_interval(retry)
+                .tick_interval(tick)
         } else {
-            cfg.with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                stage(policy, deliver(Hard)).only(Hard),
-            )
+            PreemptionConfig::hard(hard_q)
+                .custom_monitor(move |snap: WorkerSnapshot<'_>| {
+                    if snap.elapsed >= hard_q {
+                        PreemptAction::HARD
+                    } else {
+                        PreemptAction::NONE
+                    }
+                })
+                .tick_interval(tick)
         }
     }
 
@@ -767,13 +735,13 @@ mod report {
     }
 
     // =========================================================================
-    // Section 4: Sub-Millisecond Priority Signal Gate (Zero Sysmon)
+    // Section 4: Sub-Millisecond Priority Slot Signal (Zero Sysmon)
     // =========================================================================
 
     fn section_4_signal_gate_backpressure() {
         print_section(
-            "4. COMPOSABLE GATE POWER: SUB-MILLISECOND PRIORITY SIGNAL (Zero Sysmon Thread)",
-            "External thread flips Arc<Signal> + sends urgent request while current_thread runs 100µs mpsc items.",
+            "4. EXTERNAL SLOT SIGNAL: SUB-MILLISECOND PRIORITY PREEMPTION (Zero Sysmon Thread)",
+            "External thread signals SlotRegistry + sends urgent request while current_thread runs 100µs mpsc items.",
         );
 
         let item_rounds = (rounds_per_ms() / 10).max(1);
@@ -789,12 +757,15 @@ mod report {
         let mut base_p99_ns = 0.0;
 
         for mode in 0..4 {
-            let urgent = Arc::new(Signal::new());
+            let registry = SlotRegistry::with_capacity(2);
             let (name, cfg, use_signal) = match mode {
                 0 => ("disabled", None, false),
                 1 => (
-                    "gate (Arc<Signal>)",
-                    Some(PreemptionConfig::new(Soft).with_gate(Arc::clone(&urgent))),
+                    "slot (external)",
+                    Some(
+                        PreemptionConfig::unmonitored(REPORT_QUANTUM)
+                            .registry(registry.clone()),
+                    ),
                     true,
                 ),
                 2 => (
@@ -815,16 +786,28 @@ mod report {
             let (ack_tx, ack_rx) = std::sync::mpsc::channel::<Duration>();
 
             let stop_driver = Arc::clone(&stop);
-            let urgent_driver = Arc::clone(&urgent);
+            let driver_registry = registry.clone();
             let driver_thread = std::thread::spawn(move || {
                 // Give the consumer loop a moment to start spinning.
                 std::thread::sleep(Duration::from_millis(15));
+                let mut urgent_monitor = Monitor::custom(|_| PreemptAction::SOFT);
                 let mut lats = Vec::with_capacity(probes);
                 for _ in 0..probes {
                     std::thread::sleep(Duration::from_millis(2));
                     let sent = Instant::now();
                     if use_signal {
-                        urgent_driver.request();
+                        urgent_monitor.tick_registry(
+                            &driver_registry,
+                            Duration::ZERO,
+                            ClockMode::Wall,
+                            true,
+                        );
+                        urgent_monitor.tick_registry(
+                            &driver_registry,
+                            Duration::ZERO,
+                            ClockMode::Wall,
+                            true,
+                        );
                     }
                     if urgent_tx.send(sent).is_err() {
                         break;
@@ -853,10 +836,8 @@ mod report {
                     black_box(acc)
                 });
 
-                let urgent_handler = Arc::clone(&urgent);
                 while let Some(sent) = urgent_rx.recv().await {
                     let lat = sent.elapsed();
-                    urgent_handler.clear();
                     let _ = ack_tx.send(lat);
                 }
 
@@ -1103,39 +1084,23 @@ mod report {
 
         // 6c. CPU-time monitor vs WallClock on 0%-CPU blocking wait vs 100%-CPU burn
         println!();
-        println!("  [6c] CPU-Time Monitor (with_cpu_monitor) vs WallClock (10 x 6ms wait vs 10 x 6ms CPU burn, q=2ms)");
+        println!("  [6c] CPU-Time Monitor (ClockMode::ThreadCpu) vs Wall (10 x 6ms wait vs 10 x 6ms CPU burn, q=2ms)");
         println!(
             "  {:<28} {:>24} {:>24}",
             "Monitor", "Preempts on 0%-CPU Wait", "Preempts on 100%-CPU Burn"
         );
         println!("  {}", "-".repeat(80));
 
-        let wall_cfg = PreemptionConfig::new(Soft)
-            .with_monitor(
-                WallClock,
-                SumMeter::<Duration>::new(),
-                once(
-                    Threshold::fixed(Duration::from_millis(2), Action::Yield)
-                        .when(PreemptContext::has_pending_work),
-                    deliver(Soft),
-                ),
-            )
+        let wall_cfg = PreemptionConfig::soft(Duration::from_millis(2))
             .tick_interval(Duration::from_millis(1));
-        let cpu_cfg = PreemptionConfig::new(Soft)
-            .with_cpu_monitor(
-                SumMeter::<Duration>::new(),
-                once(
-                    Threshold::fixed(Duration::from_millis(2), Action::Yield)
-                        .when(PreemptContext::has_pending_work),
-                    deliver(Soft),
-                ),
-            )
+        let cpu_cfg = PreemptionConfig::soft(Duration::from_millis(2))
+            .clock_mode(ClockMode::ThreadCpu)
             .tick_interval(Duration::from_millis(1));
 
         let rounds_6ms = rounds_per_ms() * 6;
         for (name, cfg) in [
-            ("WallClock (2ms)", wall_cfg),
-            ("with_cpu_monitor (2ms)", cpu_cfg),
+            ("ClockMode::Wall (2ms)", wall_cfg),
+            ("ClockMode::ThreadCpu (2ms)", cpu_cfg),
         ] {
             let rt = build_ct(Some(cfg), true);
 

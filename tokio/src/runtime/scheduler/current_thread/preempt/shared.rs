@@ -2,7 +2,7 @@ use super::super::{Handle, Notified};
 
 use crate::loom::sync::Arc;
 use crate::runtime::metrics::ScheduleLatencyInstant;
-use crate::runtime::preempt::{PreemptContext, PreemptHost, SlotHints};
+use crate::runtime::preempt::{is_io_or_time_enabled, PreemptHost};
 use crate::runtime::task::Schedule;
 
 use std::sync::atomic::Ordering::Acquire;
@@ -51,65 +51,22 @@ impl Handle {
     }
 
     cfg_preempt_fair! {
-        #[track_caller]
-        pub(in crate::runtime) fn spawn_in_group<F>(
-            me: &Arc<Self>,
-            future: F,
-            id: crate::runtime::task::Id,
-            spawned_at: crate::runtime::task::SpawnLocation,
-            group: Arc<crate::runtime::preempt::task_group::TaskGroupInner>,
-        ) -> crate::task::JoinHandle<F::Output>
-        where
-            F: crate::future::Future + Send + 'static,
-            F::Output: Send + 'static,
-        {
-            let (handle, notified) = crate::runtime::preempt::bind_task_in_group(
-                &me.shared.owned,
-                me.clone(),
-                &me.task_hooks,
-                future,
-                id,
-                spawned_at,
-                group,
-            );
-
-            if let Some(notified) = notified {
-                me.schedule(notified);
-            }
-
-            handle
-        }
-
-        pub(in crate::runtime) fn min_vruntime_ns(&self) -> u64 {
-            self.shared.preempt.min_vruntime_ns()
+        pub(in crate::runtime) fn create_task_group(
+            &self,
+            queue: crate::runtime::preempt::task_group::GroupQueue,
+            config: preempt_sched::wfq::FairConfig,
+        ) -> Arc<crate::runtime::preempt::task_group::TaskGroupInner> {
+            self.shared.preempt.create_task_group(queue, config)
         }
     }
 }
 
 impl PreemptHost for Arc<Handle> {
-    fn work_snapshot(&self, hints: SlotHints) -> PreemptContext {
-        let preempt = &self.shared.preempt;
-        let stealable_tasks = self
-            .shared
-            .inject
-            .len()
-            .saturating_add(self.shared.worker_metrics.queue_depth())
-            .saturating_add(preempt.demoted_len())
-            .saturating_add(usize::from(self.shared.woken.load(Acquire)));
-        #[cfg(feature = "preempt-hard")]
-        let suspended_tasks = self.shared.worker_metrics.suspended_queue_depth();
-        #[cfg(not(feature = "preempt-hard"))]
-        let suspended_tasks = 0;
-        let parked = self.shared.parked.load(Acquire);
-        PreemptContext::from_hints(hints)
-            .with_stealable_tasks(stealable_tasks)
-            .with_suspended_tasks(suspended_tasks)
-            .with_workers(1, usize::from(!parked))
-            .with_unpolled_driver(self.has_driver() && !parked)
-    }
-
-    #[inline]
-    fn has_driver(&self) -> bool {
-        self.driver.is_io_or_time_enabled()
+    fn has_global_work(&self) -> bool {
+        !self.shared.inject.is_empty()
+            || self.shared.worker_metrics.queue_depth() > 0
+            || self.shared.preempt.has_demoted()
+            || self.shared.woken.load(Acquire)
+            || (is_io_or_time_enabled(&self.driver) && !self.shared.parked.load(Acquire))
     }
 }

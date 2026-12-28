@@ -8,8 +8,8 @@
 //! - **Soft-only preemption** (`feature = "preempt"` without `preempt-hard`)
 //!   and non-preempt builds: every deferral guard is a zero-sized type with no
 //!   `Drop` glue.
-//! - **Slot exemption** (`slot::exempt_guard`) is active under any `preempt`
-//!   build (soft or hard) and is a ZST no-op otherwise.
+//! - **Slot exemption** (`slot::exempt`) is active under any `preempt` build
+//!   (soft or hard) and is a no-op otherwise.
 
 pub(crate) mod cell {
     pub(crate) use super::ExclusiveCell;
@@ -17,7 +17,8 @@ pub(crate) mod cell {
 
 cfg_preempt_hard! {
     pub(crate) mod defer {
-        pub(crate) use preempt::defer::{guard, DeferGuard};
+        #[allow(unused_imports)]
+        pub(crate) use preempt::defer::{guard, poll_future, scope, DeferGuard};
 
         #[must_use]
         #[derive(Debug)]
@@ -40,12 +41,20 @@ cfg_preempt_hard! {
             OptionalDeferGuard(defer.then(guard))
         }
     }
+
+    pub(crate) mod tls {
+        #[allow(unused_imports)]
+        pub(crate) use preempt::tls::run_scoped;
+    }
 }
 
 cfg_not_preempt_hard! {
     pub(crate) mod defer {
         use crate::util::markers::SyncNotSend;
+        use std::future::Future;
         use std::marker::PhantomData;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
 
         #[must_use]
         #[derive(Debug)]
@@ -72,9 +81,52 @@ cfg_not_preempt_hard! {
             DeferGuard(PhantomData)
         }
 
+        #[allow(dead_code)]
+        #[inline(always)]
+        pub(crate) fn scope<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+
+        #[allow(dead_code)]
+        #[inline(always)]
+        pub(crate) fn poll_future<F: Future + ?Sized>(
+            future: Pin<&mut F>,
+            cx: &mut Context<'_>,
+        ) -> Poll<F::Output> {
+            future.poll(cx)
+        }
+
         #[inline(always)]
         pub(crate) fn optional_guard(_defer: bool) -> OptionalDeferGuard {
             OptionalDeferGuard(PhantomData)
+        }
+    }
+
+    pub(crate) mod tls {
+        #[allow(dead_code)]
+        #[inline(always)]
+        pub(crate) fn run_scoped<S, R>(
+            enter: impl FnOnce() -> S,
+            exit: impl FnOnce(S),
+            f: impl FnOnce() -> R,
+        ) -> R {
+            struct ExitGuard<S, E: FnOnce(S)> {
+                state: Option<(S, E)>,
+            }
+
+            impl<S, E: FnOnce(S)> Drop for ExitGuard<S, E> {
+                fn drop(&mut self) {
+                    if let Some((state, exit)) = self.state.take() {
+                        exit(state);
+                    }
+                }
+            }
+
+            let state = enter();
+            let _guard = ExitGuard {
+                state: Some((state, exit)),
+            };
+            f()
         }
     }
 }
@@ -110,23 +162,26 @@ impl<T> ExclusiveCell<T> {
 cfg_preempt! {
     #[allow(dead_code)]
     pub(crate) mod slot {
-        pub(crate) use preempt::slot::{exempt_guard, CurrentExemptGuard};
+        pub(crate) use preempt::slot::exempt;
     }
 }
 
 cfg_not_preempt! {
     #[allow(dead_code)]
     pub(crate) mod slot {
-        use crate::util::markers::SyncNotSend;
-        use std::marker::PhantomData;
-
-        #[must_use]
-        #[derive(Debug)]
-        pub(crate) struct CurrentExemptGuard(PhantomData<SyncNotSend>);
-
         #[inline(always)]
-        pub(crate) fn exempt_guard() -> CurrentExemptGuard {
-            CurrentExemptGuard(PhantomData)
+        pub(crate) fn exempt<R>(f: impl FnOnce() -> R) -> R {
+            f()
         }
     }
+}
+
+/// Runs `f` with hard preemption deferred and the current preemption slot
+/// exempted, enforcing canonical acquisition (`defer` before `exempt`) and
+/// release (`exempt` before `defer`) order. Zero-cost no-op when preemption
+/// is disabled.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn exempt_and_defer<R>(f: impl FnOnce() -> R) -> R {
+    defer::scope(|| slot::exempt(f))
 }

@@ -183,12 +183,7 @@ use self::core::Cell;
 use self::core::Header;
 
 cfg_preempt_fair! {
-    pub(super) mod fair;
-}
-
-cfg_not_preempt_fair! {
-    #[path = "fair_mock.rs"]
-    pub(super) mod fair;
+    pub(crate) mod fair;
 }
 
 mod error;
@@ -263,6 +258,12 @@ impl<S> Notified<S> {
             self.0.header().set_scheduled_at(scheduled_at);
         }
     }
+
+    cfg_preempt! {
+        pub(crate) fn get_scheduled_at(&self) -> ScheduleLatencyInstant {
+            self.0.header().get_scheduled_at()
+        }
+    }
 }
 
 // safety: This type cannot be used to touch the task without first verifying
@@ -335,6 +336,12 @@ pub(crate) trait Schedule: Sync + Sized + 'static {
     /// Polling the task resulted in a panic. Should the runtime shutdown?
     fn unhandled_panic(&self) {
         // By default, do nothing. This maintains the 1.0 behavior.
+    }
+
+    /// Returns `true` if runtime preemption is configured on this scheduler.
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    fn preemption_enabled(&self) -> bool {
+        false
     }
 
     /// Poll duration threshold below which a previously CPU-bound task decays

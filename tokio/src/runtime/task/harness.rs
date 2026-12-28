@@ -211,8 +211,13 @@ where
                 let header_ptr = self.header_ptr();
                 let waker_ref = waker_ref::<S>(&header_ptr);
                 let cx = Context::from_waker(&waker_ref);
-                let fair = super::fair::PollGuard::enter(self.header());
+                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+                let fair = super::fair::PollGuard::enter(
+                    self.header(),
+                    self.core().scheduler.preemption_enabled(),
+                );
                 let res = poll_future(self.core(), cx);
+                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
                 let mlfq_start = fair.exit_poll();
 
                 if res == Poll::Ready(()) {
@@ -220,6 +225,7 @@ where
                     return PollFuture::Complete;
                 }
 
+                #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
                 super::fair::on_pending(self.header(), &self.core().scheduler, mlfq_start);
 
                 let transition_res = self.state().transition_to_idle();
@@ -556,17 +562,23 @@ fn poll_future<T: Future, S: Schedule>(core: &Core<T, S>, cx: Context<'_>) -> Po
     let output = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         struct Guard<'a, T: Future, S: Schedule> {
             core: &'a Core<T, S>,
+            disarmed: bool,
         }
         impl<'a, T: Future, S: Schedule> Drop for Guard<'a, T, S> {
             fn drop(&mut self) {
-                // If the future panics on poll, we drop it inside the panic
-                // guard.
-                self.core.drop_future_or_output();
+                if !self.disarmed {
+                    // If the future panics on poll, we drop it inside the panic
+                    // guard.
+                    self.core.drop_future_or_output();
+                }
             }
         }
-        let guard = Guard { core };
+        let mut guard = Guard {
+            core,
+            disarmed: false,
+        };
         let res = guard.core.poll(cx);
-        mem::forget(guard);
+        guard.disarmed = true;
         res
     }));
 

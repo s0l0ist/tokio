@@ -69,5 +69,5 @@ pub(crate) struct Config {
 
     /// Runtime task preemption configuration.
     #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-    pub(crate) preemption: Option<crate::runtime::PreemptionConfig>,
+    pub(crate) preemption: Option<crate::runtime::preempt::PreemptionConfig>,
 }

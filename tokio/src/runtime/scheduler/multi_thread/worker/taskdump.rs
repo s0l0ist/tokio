@@ -9,51 +9,53 @@ use std::time::Duration;
 
 impl Handle {
     pub(super) fn trace_core(&self, mut core: Box<Core>) -> Box<Core> {
-        let _exempt = crate::loom::preempt::slot::exempt_guard();
+        crate::loom::preempt::slot::exempt(|| {
+            core.is_traced = false;
 
-        core.is_traced = false;
-
-        if core.is_shutdown {
-            return core;
-        }
-
-        // wait for other workers, or timeout without tracing
-        let timeout = Duration::from_millis(250); // a _very_ generous timeout
-        let barrier =
-            if let Some(barrier) = self.shared.trace_status.trace_start.wait_timeout(timeout) {
-                barrier
-            } else {
-                // don't attempt to trace
+            if core.is_shutdown {
                 return core;
-            };
+            }
 
-        if !barrier.is_leader() {
-            // wait for leader to finish tracing
+            // wait for other workers, or timeout without tracing
+            let timeout = Duration::from_millis(250); // a _very_ generous timeout
+            let barrier =
+                if let Some(barrier) = self.shared.trace_status.trace_start.wait_timeout(timeout) {
+                    barrier
+                } else {
+                    // don't attempt to trace
+                    return core;
+                };
+
+            if !barrier.is_leader() {
+                // wait for leader to finish tracing
+                self.shared.trace_status.trace_end.wait();
+                return core;
+            }
+
+            // trace
+
+            let owned = &self.shared.owned;
+            let mut local = self.shared.steal_all();
+            let injection = &self.shared.inject;
+            self.shared
+                .preempt
+                .drain_demoted(|task| injection.push(task));
+
+            let traces = trace_multi_thread(owned, &mut local, injection)
+                .into_iter()
+                .map(|(id, trace)| dump::Task::new(id, trace))
+                .collect();
+
+            let result = dump::Dump::new(traces);
+
+            // stash the result
+            self.shared.trace_status.stash_result(result);
+
+            // allow other workers to proceed
             self.shared.trace_status.trace_end.wait();
-            return core;
-        }
 
-        // trace
-
-        let owned = &self.shared.owned;
-        let mut local = self.shared.steal_all();
-        let injection = &self.shared.inject;
-        self.shared.preempt.drain_demoted(|task| injection.push(task));
-
-        let traces = trace_multi_thread(owned, &mut local, injection)
-            .into_iter()
-            .map(|(id, trace)| dump::Task::new(id, trace))
-            .collect();
-
-        let result = dump::Dump::new(traces);
-
-        // stash the result
-        self.shared.trace_status.stash_result(result);
-
-        // allow other workers to proceed
-        self.shared.trace_status.trace_end.wait();
-
-        core
+            core
+        })
     }
 }
 

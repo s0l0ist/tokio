@@ -80,16 +80,11 @@ use std::task::Waker;
 use std::thread;
 use std::time::{Duration, Instant};
 
-mod loop_driver;
-#[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-pub(in crate::runtime) use loop_driver::MaintenanceAction;
-#[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
-use loop_driver::MaintenanceAction;
-#[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-use loop_driver::TurnStep;
-use loop_driver::{IdleAction, PlainDriver, PollStep, WorkerDriver};
-
 mod metrics;
+
+cfg_preempt! {
+    mod preempt;
+}
 
 cfg_taskdump! {
     mod taskdump;
@@ -97,15 +92,6 @@ cfg_taskdump! {
 
 cfg_not_taskdump! {
     mod taskdump_mock;
-}
-
-cfg_preempt! {
-    mod preempt;
-}
-
-cfg_not_preempt! {
-    mod preempt_mock;
-    use preempt_mock as preempt;
 }
 
 #[cfg(all(tokio_unstable, feature = "time"))]
@@ -140,7 +126,7 @@ struct Core {
     /// queue. This effectively results in the **last** scheduled task to be run
     /// next (LIFO). This is an optimization for improving locality which
     /// benefits message passing patterns and helps to reduce latency.
-    lifo_slot: preempt::LifoSlot,
+    lifo_slot: Option<Notified>,
 
     /// When `true`, locally scheduled tasks go to the LIFO slot. When `false`,
     /// they go to the back of the `run_queue`.
@@ -223,6 +209,10 @@ pub(crate) struct Shared {
     /// Collects metrics from the runtime.
     pub(super) scheduler_metrics: SchedulerMetrics,
 
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    /// Runtime preemption state and demoted queue.
+    pub(super) preempt: preempt::SharedPreempt,
+
     pub(super) worker_metrics: Box<[WorkerMetrics]>,
 
     /// Startup time of this scheduler.
@@ -235,9 +225,6 @@ pub(crate) struct Shared {
     /// investigations. This does nothing (empty struct, no drop impl) unless
     /// the `tokio_internal_mt_counters` `cfg` flag is set.
     _counters: Counters,
-
-    /// Preemption state.
-    pub(super) preempt: preempt::SharedPreempt,
 }
 
 /// Data synchronized by the scheduler mutex
@@ -279,7 +266,8 @@ pub(crate) struct Context {
     /// handle yielded tasks.
     pub(crate) defer: Defer,
 
-    /// Thread-local preemption state.
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    /// Per-worker preemption state.
     preempt: preempt::ContextPreempt,
 }
 
@@ -321,7 +309,7 @@ pub(super) fn create(
 
         cores.push(Box::new(Core {
             tick: 0,
-            lifo_slot: preempt::LifoSlot::new(),
+            lifo_slot: None,
             lifo_enabled: !config.disable_lifo_slot,
             run_queue,
             #[cfg(all(tokio_unstable, feature = "time"))]
@@ -343,9 +331,10 @@ pub(super) fn create(
 
     let (idle, idle_synced) = Idle::new(size);
     let schedule_latency_start = config.track_task_schedule_latency.then(Instant::now);
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    let preempt_rt = preempt::SharedPreempt::new(size.saturating_add(64), &config);
 
     let remotes_len = remotes.len();
-    let preempt = preempt::SharedPreempt::new(size, &config);
     let handle = Arc::new(Handle {
         name,
         task_hooks: TaskHooks::from_config(&config),
@@ -363,10 +352,11 @@ pub(super) fn create(
             trace_status: TraceStatus::new(remotes_len),
             config,
             scheduler_metrics: SchedulerMetrics::new(),
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            preempt: preempt_rt,
             worker_metrics: worker_metrics.into_boxed_slice(),
             schedule_latency_start,
             _counters: Counters,
-            preempt,
         },
         driver: driver_handle,
         blocking_spawner,
@@ -376,7 +366,11 @@ pub(super) fn create(
         is_shutdown: AtomicBool::new(false),
     });
 
-    handle.shared.preempt.start_arc(&handle, &handle.shared.config, size)?;
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    handle
+        .shared
+        .preempt
+        .start_arc(&handle, &handle.shared.config, size)?;
 
     let mut launch = Launch(vec![]);
 
@@ -396,8 +390,19 @@ pub(crate) fn block_in_place<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
 {
-    let mut _preempt = preempt::block_in_place_guard();
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    return preempt::block_in_place_scope(|park| block_in_place_inner(f, || park.park()));
 
+    #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
+    block_in_place_inner(f, || {})
+}
+
+#[track_caller]
+#[inline(always)]
+fn block_in_place_inner<F, R>(f: F, on_enter: impl FnOnce()) -> R
+where
+    F: FnOnce() -> R,
+{
     // Try to steal the worker core back
     struct Reset {
         take_core: bool,
@@ -411,10 +416,17 @@ where
                     if self.take_core {
                         let core = cx.worker.core.take();
 
-                        if core.is_some() {
+                        if let Some(ref _core) = core {
                             cx.worker.handle.shared.worker_metrics[cx.worker.index]
                                 .set_thread_id(thread::current().id());
+                            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+                            cx.preempt.on_core_reclaimed(
+                                _core,
+                                &cx.worker.handle.shared,
+                                cx.worker.index,
+                            );
                         } else {
+                            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
                             cx.preempt.on_core_lost(&cx.worker.handle.shared.preempt);
                         }
 
@@ -439,9 +451,10 @@ where
     };
 
     if had_entered {
+        on_enter();
+
         // Unset the current task's budget. Blocking sections are not
         // constrained by task budgets.
-        _preempt.park();
         let _reset = Reset {
             take_core,
             budget: coop::stop(),
@@ -528,10 +541,11 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
 
         // In order to block, the core must be sent to another thread for
         // execution.
+        //
+        // First, move the core back into the worker's shared core slot.
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
         cx.preempt
             .before_core_handoff(&cx.worker.handle.shared, cx.worker.index);
-
-        // First, move the core back into the worker's shared core slot.
         cx.worker.core.set(core);
 
         // Next, clone the worker handle and send it to a new thread for
@@ -547,50 +561,34 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
 }
 
 impl Launch {
-    fn shutdown_cores(self) {
-        for worker in self.0 {
-            if let Some(mut core) = worker.core.take() {
-                core.pre_shutdown(&worker);
-                worker.handle.shutdown_core(core);
-            }
-        }
-    }
-
     pub(crate) fn launch(self) -> io::Result<()> {
+        #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
+        if self.0.first().is_some_and(|w| w.handle.shared.preempt.is_hard()) {
+            return preempt::launch_hard(self);
+        }
+
         let rt = runtime::Handle::current();
-        let mut startup = self
-            .0
-            .first()
-            .map(|w| w.handle.shared.preempt.startup_handshake())
-            .unwrap_or_else(|| preempt::StartupHandshake::new(false));
 
         for worker in &self.0 {
             let worker_to_run = worker.clone();
-            let token = startup.token();
-            let job = move || run_with_startup(worker_to_run, token);
-            let fn_size = size_of_val(&job);
+            let fn_size = size_of_val(&worker_to_run);
             let (_, result) = rt.inner.blocking_spawner().spawn_blocking_inner(
-                job,
+                move || run(worker_to_run),
                 blocking::Mandatory::NonMandatory,
                 SpawnMeta::new_unnamed(fn_size),
                 &rt,
             );
 
             if let Err(error) = result {
-                startup.abort();
-                self.shutdown_cores();
+                for worker in self.0 {
+                    if let Some(mut core) = worker.core.take() {
+                        core.pre_shutdown(&worker);
+                        worker.handle.shutdown_core(core);
+                    }
+                }
+
                 return Err(io::Error::from(error));
             }
-
-            startup.record_spawned();
-        }
-
-        if let Err(err) = startup.wait() {
-            if let Some(worker) = self.0.first() {
-                worker.handle.close();
-            }
-            self.shutdown_cores();
-            return Err(err);
         }
 
         Ok(())
@@ -598,10 +596,6 @@ impl Launch {
 }
 
 fn run(worker: Arc<Worker>) {
-    run_with_startup(worker, preempt::StartupToken::none());
-}
-
-fn run_with_startup(worker: Arc<Worker>, startup: preempt::StartupToken) {
     #[allow(dead_code)]
     struct AbortOnPanic;
 
@@ -636,13 +630,21 @@ fn run_with_startup(worker: Arc<Worker>, startup: preempt::StartupToken) {
             worker,
             core: RefCell::new(None),
             defer: Defer::new(),
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
             preempt: preempt::ContextPreempt::new(),
         });
 
         context::set_scheduler(&cx, || {
             let cx = cx.expect_multi_thread();
 
-            cx.run(core, startup);
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            if cx.worker.handle.shared.preempt.is_enabled() {
+                cx.run_preempt(core);
+            } else {
+                cx.run(core);
+            }
+            #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
+            cx.run(core);
 
             // Check if there are any deferred tasks to notify. This can happen when
             // the worker core is lost due to `block_in_place()` being called from
@@ -653,13 +655,7 @@ fn run_with_startup(worker: Arc<Worker>, startup: preempt::StartupToken) {
 }
 
 impl Context {
-    fn run(&self, core: Box<Core>, startup: preempt::StartupToken) {
-        if let Some(core) = self.try_run_preempt(core, startup) {
-            self.run_loop(core, &mut PlainDriver);
-        }
-    }
-
-    fn run_loop<'cx, D: WorkerDriver<'cx>>(&'cx self, mut core: Box<Core>, driver: &mut D) {
+    fn run(&self, mut core: Box<Core>) {
         // Reset `lifo_enabled` here in case the core was previously stolen from
         // a task that had the LIFO slot disabled.
         self.reset_lifo_enabled(&mut core);
@@ -672,7 +668,6 @@ impl Context {
             self.assert_lifo_enabled_is_correct(&core);
 
             if core.is_traced {
-                driver.on_leave_active();
                 core = self.worker.handle.trace_core(core);
             }
 
@@ -680,54 +675,11 @@ impl Context {
             core.tick();
 
             // Run maintenance, if needed
-            let just_polled_driver = match driver.maintenance_action(self, &core) {
-                MaintenanceAction::Skip => false,
-                #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-                MaintenanceAction::DeferOnly { wake_deferred } => {
-                    if wake_deferred {
-                        core = self.wake_local_deferred(core);
-                    }
-                    core.maintenance(&self.worker);
-                    true
-                }
-                MaintenanceAction::ParkYield { wake_deferred } => {
-                    super::counters::inc_num_maintenance();
-                    core.stats.end_processing_scheduled_tasks();
-                    core = self.park_yield_with_defer(core, wake_deferred);
-                    driver.on_driver_yield(&core);
-                    core.maintenance(&self.worker);
-                    core.stats.start_processing_scheduled_tasks();
-                    true
-                }
-            };
-
-            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-            {
-                if core.is_shutdown || core.is_traced {
-                    driver.on_leave_active();
-                    continue;
-                }
-
-                match driver.before_ready(self, core) {
-                    ControlFlow::Continue(TurnStep::Continue(c)) => core = c,
-                    ControlFlow::Continue(TurnStep::Handled(c)) => {
-                        core = c;
-                        continue;
-                    }
-                    ControlFlow::Continue(TurnStep::RunDemoted(c, task)) => {
-                        core = match self.run_task(task, c, true, driver) {
-                            ControlFlow::Continue(core) => core,
-                            ControlFlow::Break(()) => return,
-                        };
-                        continue;
-                    }
-                    ControlFlow::Break(()) => return,
-                }
-            }
+            core = self.maintenance(core);
 
             // First, check work available to the current worker.
             if let Some(task) = core.next_task(&self.worker) {
-                core = match self.run_task(task, core, false, driver) {
+                core = match self.run_task(task, core) {
                     ControlFlow::Continue(core) => core,
                     ControlFlow::Break(()) => return,
                 };
@@ -742,74 +694,20 @@ impl Context {
             if let Some(task) = core.steal_work(&self.worker) {
                 // Found work, switch back to processing
                 core.stats.start_processing_scheduled_tasks();
-                core = match self.run_task(task, core, false, driver) {
+                core = match self.run_task(task, core) {
                     ControlFlow::Continue(core) => core,
                     ControlFlow::Break(()) => return,
                 };
             } else {
-                match driver.idle_action(self, just_polled_driver) {
-                    IdleAction::Park => {
-                        // Wait for work
-                        core = if !self.defer.is_empty() {
-                            self.park_yield(core)
-                        } else {
-                            self.park(core)
-                        };
-                        core.stats.start_processing_scheduled_tasks();
-                    }
-                    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-                    IdleAction::RunPreempted { poll_driver } => {
-                        if core.is_searching {
-                            core.is_searching = false;
-                            if self
-                                .worker
-                                .handle
-                                .shared
-                                .idle
-                                .transition_worker_from_searching()
-                            {
-                                self.worker.handle.notify_if_work_pending();
-                            }
-                        }
-
-                        if !just_polled_driver {
-                            if poll_driver {
-                                core = self.park_yield(core);
-                                driver.on_driver_yield(&core);
-                            } else {
-                                core = self.wake_local_deferred(core);
-                            }
-                            core.maintenance(&self.worker);
-                        }
-                        core.stats.start_processing_scheduled_tasks();
-
-                        if core.is_shutdown || core.is_traced {
-                            driver.on_leave_active();
-                            continue;
-                        }
-
-                        match driver.on_idle_preempted(self, core) {
-                            ControlFlow::Continue(TurnStep::Continue(c) | TurnStep::Handled(c)) => {
-                                core = c;
-                            }
-                            ControlFlow::Continue(TurnStep::RunDemoted(c, task)) => {
-                                core = match self.run_task(task, c, true, driver) {
-                                    ControlFlow::Continue(core) => core,
-                                    ControlFlow::Break(()) => return,
-                                };
-                            }
-                            ControlFlow::Break(()) => return,
-                        }
-                    }
-                }
+                // Wait for work
+                core = if !self.defer.is_empty() {
+                    self.park_yield(core)
+                } else {
+                    self.park(core)
+                };
+                core.stats.start_processing_scheduled_tasks();
             }
         }
-
-        driver.on_leave_active();
-        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-        let Some(mut core) = driver.on_shutdown(self, core) else {
-            return;
-        };
 
         #[cfg(all(tokio_unstable, feature = "time"))]
         {
@@ -827,12 +725,16 @@ impl Context {
         }
 
         core.pre_shutdown(&self.worker);
-
         // Signal shutdown
         self.worker.handle.shutdown_core(core);
     }
 
-    fn begin_poll_handoff(&self, core: &mut Core) -> bool {
+    /// Running a task may consume the core. If the core is still available when
+    /// running the task completes, it is returned. Otherwise, the worker will need
+    /// to stop processing.
+    fn run_task(&self, task: Notified, mut core: Box<Core>) -> ControlFlow<(), Box<Core>> {
+        let task = self.worker.handle.shared.owned.assert_owner(task);
+
         // Make sure the worker is not in the **searching** state. This enables
         // another idle worker to try to steal work.
         let notified_parked_worker = core.transition_from_searching(&self.worker);
@@ -858,95 +760,54 @@ impl Context {
         {
             core.had_driver = park::HadDriver::No;
             self.worker.handle.notify_parked_local();
-            true
-        } else {
-            notified_parked_worker
-        }
-    }
-
-    fn prepare_poll_frame(
-        &self,
-        mut core: Box<Core>,
-        schedule_latency_context: Option<crate::runtime::metrics::ScheduleLatencyContext>,
-        notify_if_extra_work: bool,
-    ) -> Option<Duration> {
-        let already_notified = self.begin_poll_handoff(&mut core);
-        if !already_notified && notify_if_extra_work {
-            self.worker.handle.notify_parked_local();
         }
 
         self.assert_lifo_enabled_is_correct(&core);
 
         // Measure each task poll independently. LIFO tasks still inherit the
         // parent's cooperative budget and scheduler critical section.
-        let task_schedule_latency = core.stats.start_poll(schedule_latency_context);
+        let schedule_latency_context = task
+            .get_scheduled_at()
+            .prepare(self.worker.handle.shared.schedule_latency_start);
+        let _task_schedule_latency = core.stats.start_poll(schedule_latency_context);
+
+        #[cfg(tokio_unstable)]
+        let task_meta = task.task_meta(_task_schedule_latency);
 
         // Make the core available to the runtime context
         *self.core.borrow_mut() = Some(core);
 
-        task_schedule_latency
-    }
-
-    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-    fn run_resumed_frame(
-        &self,
-        mut core: Box<Core>,
-        has_demoted: bool,
-        resume: impl FnOnce() -> Option<Box<Core>>,
-    ) -> ControlFlow<(), Box<Core>> {
-        if let Some(lifo_task) = core.lifo_slot.take() {
-            core.run_queue.push_back_or_overflow(
-                lifo_task,
-                &*self.worker.handle,
-                &mut core.stats,
-            );
-        }
-
-        let has_extra_work =
-            core.has_tasks() || !self.worker.inject().is_empty() || has_demoted;
-        let _ = self.prepare_poll_frame(core, None, has_extra_work);
-
-        let Some(mut core) = resume() else {
-            return ControlFlow::Break(());
-        };
-        self.reset_lifo_enabled(&mut core);
-        ControlFlow::Continue(core)
-    }
-
-    /// Running a task may consume the core. If the core is still available when
-    /// running the task completes, it is returned. Otherwise, the worker will need
-    /// to stop processing.
-    fn run_task<'cx, D: WorkerDriver<'cx>>(
-        &'cx self,
-        task: Notified,
-        core: Box<Core>,
-        is_demoted: bool,
-        driver: &mut D,
-    ) -> ControlFlow<(), Box<Core>> {
-        let task = self.worker.handle.shared.owned.assert_owner(task);
-        let schedule_latency_context = task
-            .get_scheduled_at()
-            .prepare(self.worker.handle.shared.schedule_latency_start);
-        let task_schedule_latency = self.prepare_poll_frame(core, schedule_latency_context, false);
-
         // Run the task
-        driver.with_task_budget(|driver| {
-            let (mut core, mut step) =
-                driver.poll_once(self, task, task_schedule_latency, is_demoted)?;
+        coop::budget(|| {
+            #[cfg(tokio_unstable)]
+            self.worker
+                .handle
+                .task_hooks
+                .poll_start_callback(&task_meta);
+
+            task.run();
+
+            #[cfg(tokio_unstable)]
+            self.worker.handle.task_hooks.poll_stop_callback(&task_meta);
 
             let mut lifo_polls = 0;
 
             // As long as there is budget remaining and a task exists in the
             // `lifo_slot`, then keep running.
             loop {
-                let allow_lifo = match step {
-                    PollStep::Completed { allow_lifo } => allow_lifo,
-                    #[cfg(all(tokio_unstable, feature = "preempt-hard", not(loom)))]
-                    PollStep::Suspended => {
-                        self.reset_lifo_enabled(&mut core);
-                        return ControlFlow::Continue(core);
+                // Check if we still have the core. If not, the core was stolen
+                // by another worker.
+                let mut core = match self.core.borrow_mut().take() {
+                    Some(core) => core,
+                    None => {
+                        // In this case, we cannot call `reset_lifo_enabled()`
+                        // because the core was stolen. The stealer will handle
+                        // that at the top of `Context::run`
+                        return ControlFlow::Break(());
                     }
                 };
+
+                core.stats.end_poll();
 
                 // Check for a task in the LIFO slot
                 let task = match core.lifo_slot.take() {
@@ -957,7 +818,7 @@ impl Context {
                     }
                 };
 
-                if !allow_lifo {
+                if !coop::has_budget_remaining() {
                     // Not enough budget left to run the LIFO task, push it to
                     // the back of the queue and return.
                     core.run_queue.push_back_or_overflow(
@@ -965,7 +826,9 @@ impl Context {
                         &*self.worker.handle,
                         &mut core.stats,
                     );
-                    self.reset_lifo_enabled(&mut core);
+                    // If we hit this point, the LIFO slot should be enabled.
+                    // There is no need to reset it.
+                    debug_assert!(core.lifo_enabled);
                     return ControlFlow::Continue(core);
                 }
 
@@ -992,11 +855,23 @@ impl Context {
                 let schedule_latency_context = task
                     .get_scheduled_at()
                     .prepare(self.worker.handle.shared.schedule_latency_start);
-                let task_schedule_latency = core.stats.start_lifo_poll(schedule_latency_context);
+                let _task_schedule_latency = core.stats.start_lifo_poll(schedule_latency_context);
 
                 *self.core.borrow_mut() = Some(core);
 
-                (core, step) = driver.poll_once(self, task, task_schedule_latency, false)?;
+                #[cfg(tokio_unstable)]
+                let task_meta = task.task_meta(_task_schedule_latency);
+
+                #[cfg(tokio_unstable)]
+                self.worker
+                    .handle
+                    .task_hooks
+                    .poll_start_callback(&task_meta);
+
+                task.run();
+
+                #[cfg(tokio_unstable)]
+                self.worker.handle.task_hooks.poll_stop_callback(&task_meta);
             }
         })
     }
@@ -1012,14 +887,23 @@ impl Context {
         );
     }
 
-    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-    fn wake_local_deferred(&self, core: Box<Core>) -> Box<Core> {
-        if self.defer.is_empty() {
-            return core;
+    fn maintenance(&self, mut core: Box<Core>) -> Box<Core> {
+        if core.tick % self.worker.handle.shared.config.event_interval == 0 {
+            super::counters::inc_num_maintenance();
+
+            core.stats.end_processing_scheduled_tasks();
+
+            // Call `park` with a 0 timeout. This enables the I/O driver, timer, ...
+            // to run without actually putting the thread to sleep.
+            core = self.park_yield(core);
+
+            // Run regularly scheduled maintenance
+            core.maintenance(&self.worker);
+
+            core.stats.start_processing_scheduled_tasks();
         }
-        *self.core.borrow_mut() = Some(core);
-        self.wake_deferred_after_park();
-        self.core.borrow_mut().take().expect("core missing")
+
+        core
     }
 
     /// Parks the worker thread while waiting for tasks to execute.
@@ -1044,7 +928,7 @@ impl Context {
                 core.stats
                     .submit(&self.worker.handle.shared.worker_metrics[self.worker.index]);
 
-                core = self.park_internal(core, None, true);
+                core = self.park_internal(core, None);
 
                 core.stats.unparked();
 
@@ -1064,19 +948,10 @@ impl Context {
     }
 
     fn park_yield(&self, core: Box<Core>) -> Box<Core> {
-        self.park_internal(core, Some(Duration::from_millis(0)), true)
+        self.park_internal(core, Some(Duration::from_millis(0)))
     }
 
-    fn park_yield_with_defer(&self, core: Box<Core>, wake_deferred: bool) -> Box<Core> {
-        self.park_internal(core, Some(Duration::from_millis(0)), wake_deferred)
-    }
-
-    fn park_internal(
-        &self,
-        mut core: Box<Core>,
-        duration: Option<Duration>,
-        wake_deferred: bool,
-    ) -> Box<Core> {
+    fn park_internal(&self, mut core: Box<Core>, duration: Option<Duration>) -> Box<Core> {
         self.assert_lifo_enabled_is_correct(&core);
 
         // Take the parker out of core
@@ -1099,6 +974,7 @@ impl Context {
 
         // Park thread
         let had_driver = {
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
             let _park = self.worker.handle.shared.preempt.park_guard(duration);
             if let Some(timeout) = duration {
                 park.park_timeout(&self.worker.handle.driver, timeout)
@@ -1107,9 +983,10 @@ impl Context {
             }
         };
 
-        if wake_deferred {
-            self.after_park();
-        }
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        self.wake_deferred_after_park();
+        #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
+        self.defer.wake();
 
         #[cfg(feature = "time")]
         match self.worker.handle.timer_flavor {
@@ -1337,7 +1214,12 @@ impl Core {
     }
 
     fn next_local_task(&mut self) -> Option<Notified> {
-        self.lifo_slot.take().or_else(|| self.run_queue.pop())
+        let task = self.lifo_slot.take().or_else(|| self.run_queue.pop());
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        if task.is_some() {
+            preempt::sync_local_work(self.has_tasks());
+        }
+        task
     }
 
     /// Function responsible for stealing tasks from another worker
@@ -1410,7 +1292,11 @@ impl Core {
     /// Returns true if the transition happened, false if there is work to do first.
     fn transition_to_parked(&mut self, worker: &Worker) -> bool {
         // Workers should not park if they have work to do or are about to be traced
-        if self.has_tasks() || worker.handle.shared.preempt.has_demoted() || self.is_traced {
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        if worker.handle.shared.preempt.has_demoted() {
+            return false;
+        }
+        if self.has_tasks() || self.is_traced {
             return false;
         }
 
@@ -1440,7 +1326,16 @@ impl Core {
         // If a task is in the lifo slot/run queue, then we must unpark regardless of
         // being notified. Same when woken to be traced: a dump unparks worker
         // threads without going through `Idle`, so the worker does it here.
-        if self.has_tasks() || worker.handle.shared.preempt.has_demoted() || self.is_traced {
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        if worker.handle.shared.preempt.has_demoted() {
+            self.is_searching = !worker
+                .handle
+                .shared
+                .idle
+                .unpark_worker_by_id(&worker.handle.shared, worker.index);
+            return true;
+        }
+        if self.has_tasks() || self.is_traced {
             // When a worker wakes, it should only transition to the "searching"
             // state when the wake originates from another worker *or* a new task
             // is pushed. We do *not* want the worker to transition to "searching"
@@ -1552,10 +1447,13 @@ impl Handle {
             }
 
             // Otherwise, use the inject queue.
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
             match self.shared.preempt.try_demote_sticky(task) {
                 Ok(()) => self.shared.scheduler_metrics.inc_remote_schedule_count(),
                 Err(task) => self.push_remote_task(task),
             }
+            #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
+            self.push_remote_task(task);
             self.notify_parked_remote();
         });
     }
@@ -1570,6 +1468,7 @@ impl Handle {
     fn schedule_local(&self, core: &mut Core, task: Notified, is_yield: bool) {
         core.stats.inc_local_schedule_count();
 
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
         let task = match self.shared.preempt.try_schedule_demoted(task, is_yield) {
             Ok(()) => {
                 if core.park.is_some() {
@@ -1590,13 +1489,17 @@ impl Handle {
             true
         } else {
             // Push to the LIFO slot
-            let prev = core.lifo_slot.replace(task);
+            let prev = core.lifo_slot.take();
             let ret = prev.is_some();
 
             if let Some(prev) = prev {
                 core.run_queue
                     .push_back_or_overflow(prev, self, &mut core.stats);
             }
+
+            core.lifo_slot = Some(task);
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            preempt::sync_local_work(true);
 
             ret
         };
@@ -1641,6 +1544,7 @@ impl Handle {
     }
 
     pub(super) fn close(&self) {
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
         self.shared.preempt.close_demoted();
         if self.shared.inject.close() {
             self.notify_all();
@@ -1682,7 +1586,13 @@ impl Handle {
             }
         }
 
-        if !self.shared.inject.is_empty() || self.shared.preempt.has_demoted() {
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        if self.shared.preempt.has_demoted() {
+            self.notify_parked_local();
+            return;
+        }
+
+        if !self.shared.inject.is_empty() {
             self.notify_parked_local();
         }
     }
@@ -1722,11 +1632,9 @@ impl Handle {
         while let Some(task) = self.next_remote_task() {
             drop(task);
         }
+
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
         self.shared.preempt.drain_demoted(drop);
-
-        drop(cores);
-
-        self.unregister_preempt();
     }
 
     fn ptr_eq(&self, other: &Handle) -> bool {

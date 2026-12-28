@@ -9,7 +9,7 @@
 
 mod queue;
 
-pub(in crate::runtime) use queue::{ErasedNotified, GroupQueue, TaskGroupInner, TaskGroupSlot};
+pub(crate) use queue::{ErasedNotified, GroupQueue, TaskGroupInner, TaskGroupSlot};
 
 use crate::loom::sync::Arc;
 use crate::runtime::handle::Handle;
@@ -20,6 +20,43 @@ use std::future::Future;
 use std::time::Duration;
 
 use preempt_sched::wfq::FairConfig;
+
+tokio_thread_local! {
+    static PENDING_SPAWN_GROUP: std::cell::Cell<Option<*const TaskGroupInner>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct PendingSpawnGroupGuard(Option<*const TaskGroupInner>);
+
+impl PendingSpawnGroupGuard {
+    fn enter(ptr: *const TaskGroupInner) -> Self {
+        let prev = PENDING_SPAWN_GROUP.with(|cell| cell.replace(Some(ptr)));
+        Self(prev)
+    }
+}
+
+impl Drop for PendingSpawnGroupGuard {
+    fn drop(&mut self) {
+        let _ = PENDING_SPAWN_GROUP.try_with(|cell| cell.set(self.0));
+    }
+}
+
+/// Claims the pending [`TaskGroupInner`] installed by [`Handle::spawn_in_group`]
+/// during [`OwnedTasks::bind_inner`](crate::runtime::task::OwnedTasks).
+#[inline]
+pub(in crate::runtime) fn take_pending_spawn_group() -> Option<Arc<TaskGroupInner>> {
+    let ptr = PENDING_SPAWN_GROUP
+        .try_with(|cell| cell.take())
+        .ok()
+        .flatten()?;
+    // SAFETY: `ptr` comes from `Arc::as_ptr(group.inner())` of a `&TaskGroup`
+    // kept alive on the stack for the entire `PendingSpawnGroupGuard` scope
+    // around `Handle::spawn_named` (with hard preemption deferred).
+    unsafe {
+        Arc::increment_strong_count(ptr);
+        Some(Arc::from_raw(ptr))
+    }
+}
 
 /// Configuration for creating a [`TaskGroup`] via
 /// [`Handle::create_task_group`].
@@ -151,13 +188,11 @@ impl Handle {
     /// Creates a new weighted fair scheduling [`TaskGroup`] bound to this
     /// runtime.
     pub fn create_task_group(&self, config: TaskGroupConfig) -> TaskGroup {
-        let initial_vruntime = self.inner.min_vruntime_ns();
+        crate::runtime::task::fair::note_task_group_created();
         let queue = GroupQueue::new(Some(self.id()));
-        let inner = Arc::new(TaskGroupInner::new(
-            queue,
-            config.into_fair_config(),
-            initial_vruntime,
-        ));
+        let inner = self
+            .inner
+            .create_task_group(queue, config.into_fair_config());
         TaskGroup::new(self.clone(), inner)
     }
 
@@ -179,41 +214,13 @@ impl Handle {
         );
         let fut_size = size_of::<F>();
         let meta = crate::util::trace::SpawnMeta::new_unnamed(fut_size);
-        if crate::runtime::AutoBox::<F>::SHOULD_BOX {
-            self.spawn_in_group_named(group, Box::pin(future), meta)
-        } else {
-            self.spawn_in_group_named(group, future, meta)
-        }
-    }
-
-    #[track_caller]
-    fn spawn_in_group_named<F>(
-        &self,
-        group: &TaskGroup,
-        future: F,
-        _meta: crate::util::trace::SpawnMeta<'_>,
-    ) -> JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let id = crate::runtime::task::Id::next();
-        #[cfg(all(
-            tokio_unstable,
-            feature = "taskdump",
-            feature = "rt",
-            target_os = "linux",
-            any(
-                target_arch = "aarch64",
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "s390x"
-            )
-        ))]
-        let future = crate::runtime::task::trace::Trace::root(future);
-        #[cfg(all(tokio_unstable, feature = "tracing"))]
-        let future = crate::util::trace::task(future, "task", _meta, id.as_u64());
-        self.inner
-            .spawn_in_group(future, id, _meta.spawned_at, Arc::clone(group.inner()))
+        crate::loom::preempt::defer::scope(|| {
+            let _guard = PendingSpawnGroupGuard::enter(Arc::as_ptr(group.inner()));
+            if crate::runtime::AutoBox::<F>::SHOULD_BOX {
+                self.spawn_named(Box::pin(future), meta)
+            } else {
+                self.spawn_named(future, meta)
+            }
+        })
     }
 }

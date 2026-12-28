@@ -457,8 +457,6 @@ impl Runtime {
         // Wakeup and shutdown all the worker threads
         self.handle.inner.shutdown();
         self.blocking_pool.shutdown(Some(duration));
-        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-        self.handle.inner.unregister_preempt();
     }
 
     /// Shuts down the runtime, without waiting for any spawned work to stop.

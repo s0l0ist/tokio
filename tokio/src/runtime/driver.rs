@@ -12,10 +12,6 @@ use crate::runtime::park::{ParkThread, UnparkThread};
 use std::io;
 use std::time::Duration;
 
-cfg_preempt! {
-    mod preempt;
-}
-
 #[derive(Debug)]
 pub(crate) struct Driver {
     inner: TimeDriver,

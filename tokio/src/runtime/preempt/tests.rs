@@ -1,11 +1,6 @@
 use super::*;
 use crate::runtime::{context, task};
 use crate::task::coop;
-use preempt::clock::WallClock;
-use preempt::meter::SumMeter;
-use preempt::monitor::{deliver, stage, Stage};
-use preempt::policy::{Action, Periodic};
-use preempt::protocol::Hard;
 use preempt::tls::{ScopeStack, TaskTls};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -148,10 +143,12 @@ fn tokio_task_tls_swaps_nested_task_locals_and_survives_unwind() {
                     assert_eq!(KEY_B.get(), "task-b");
                 });
             });
-            tls.restore(saved_a);
             assert!(ScopeStack::is_empty());
         });
     });
+    assert!(ScopeStack::is_empty());
+    assert!(KEY_A.try_get().is_err());
+    assert!(KEY_B.try_get().is_err());
 }
 
 #[test]
@@ -160,21 +157,11 @@ fn loom_sync_locks_and_condvar_defer_preemption() {
     use crate::runtime::Builder;
     use std::cell::RefCell;
 
-    let hard_stage = stage(
-        Periodic::after(
-            Duration::from_millis(100),
-            Duration::from_millis(50),
-            Action::Yield,
-        ),
-        deliver(Hard),
-    )
-    .only(Hard);
     let rt = Builder::new_current_thread()
-        .preemption(PreemptionConfig::new(Hard).with_monitor(
-            WallClock,
-            SumMeter::<Duration>::new(),
-            hard_stage,
-        ))
+        .preemption(
+            PreemptionConfig::hard(Duration::from_millis(100))
+                .retry_interval(Duration::from_millis(50)),
+        )
         .build()
         .unwrap();
 

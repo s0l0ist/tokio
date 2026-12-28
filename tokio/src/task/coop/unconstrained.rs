@@ -22,7 +22,10 @@ where
     cfg_coop! {
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             let inner = self.project().inner;
-            crate::task::coop::with_unconstrained(|| inner.poll(cx))
+            let res = crate::task::coop::with_unconstrained(|| inner.poll(cx));
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            crate::runtime::context::set_poll_unconstrained_pending(res.is_pending());
+            res
         }
     }
 

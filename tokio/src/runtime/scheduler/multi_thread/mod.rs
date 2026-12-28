@@ -22,8 +22,6 @@ pub(crate) mod queue;
 
 mod worker;
 pub(crate) use worker::{Context, Launch, Shared};
-#[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-pub(in crate::runtime) use worker::MaintenanceAction;
 
 cfg_taskdump! {
     mod trace;

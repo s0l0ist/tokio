@@ -124,6 +124,10 @@ impl task::Schedule for Arc<Handle> {
     }
 
     cfg_preempt_fair! {
+        fn preemption_enabled(&self) -> bool {
+            self.shared.preempt.is_enabled()
+        }
+
         fn fast_poll_threshold(&self) -> std::time::Duration {
             self.shared.preempt.fast_poll_threshold()
         }

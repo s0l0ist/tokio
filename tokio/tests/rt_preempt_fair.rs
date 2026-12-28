@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::runtime::preempt::AccountingClock;
+use tokio::runtime::preempt::ClockMode;
 #[cfg(feature = "preempt-hard")]
 use tokio::runtime::TaskGroup;
 use tokio::runtime::{Builder, PreemptionConfig, TaskGroupConfig};
@@ -521,9 +521,9 @@ fn task_group_cfs_sleeper_clamping_prevents_credit_hoarding() {
 fn task_group_thread_cpu_accounting_clock() {
     for is_mt in [false, true] {
         #[cfg(feature = "preempt-hard")]
-        let cfg = staged_cfg(2, 5).with_accounting_clock(AccountingClock::ThreadCpu);
+        let cfg = staged_cfg(2, 5).clock_mode(ClockMode::ThreadCpu);
         #[cfg(not(feature = "preempt-hard"))]
-        let cfg = soft_cfg(2).with_accounting_clock(AccountingClock::ThreadCpu);
+        let cfg = soft_cfg(2).clock_mode(ClockMode::ThreadCpu);
         let rt = build_rt(is_mt, 2, cfg);
         rt.block_on(async {
             let handle = tokio::runtime::Handle::current();
@@ -982,10 +982,10 @@ fn task_group_hard_weighted_fairness_against_ungrouped() {
 
 #[test]
 fn task_group_thread_cpu_accounting_bills_demoted_ungrouped_cpu_not_wall() {
-    // Under `AccountingClock::ThreadCpu`, demoted ungrouped polls must bill
+    // Under `ClockMode::ThreadCpu`, demoted ungrouped polls must bill
     // thread CPU time (not wall time) into `default_vruntime` / `min_vruntime`.
     for is_mt in [false, true] {
-        let cfg = soft_cfg(2).with_accounting_clock(AccountingClock::ThreadCpu);
+        let cfg = soft_cfg(2).clock_mode(ClockMode::ThreadCpu);
         let rt = build_rt(is_mt, 1, cfg);
         rt.block_on(async {
             let handle = tokio::runtime::Handle::current();
@@ -1025,7 +1025,7 @@ fn task_group_thread_cpu_accounting_bills_demoted_ungrouped_cpu_not_wall() {
 #[test]
 fn sticky_over_budget_demotion_does_not_starve_ready_polls_before_first_preemption() {
     // Reproduces the exact zero-cost bootstrap bug with ZERO preemptions
-    // recorded (`PreemptionConfig::new(Soft).with_target_slice(12ms)`):
+    // recorded (`PreemptionConfig::unmonitored(12ms)`):
     // - Worker 1 anchors `min_vruntime` at 0 by running `light`.
     // - Worker 0 burns 25 ms in `heavy` without any preemption occurring
     //   (`last_preempt_ns == 0`).
@@ -1034,8 +1034,7 @@ fn sticky_over_budget_demotion_does_not_starve_ready_polls_before_first_preempti
     // - Worker 0 must run all 4 x 1 ms = 4 ms of ready tasks within the 12 ms
     //   configured slice floor BEFORE running the sticky-demoted sibling
     //   (instead of yielding after 1 poll on `Duration::ZERO`).
-    let cfg = PreemptionConfig::new(tokio::runtime::preempt::protocol::Soft)
-        .with_target_slice(Duration::from_millis(12));
+    let cfg = PreemptionConfig::unmonitored(Duration::from_millis(12));
     let rt = build_rt(true, 2, cfg);
     let metrics = rt.metrics();
 

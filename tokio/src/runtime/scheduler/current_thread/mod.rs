@@ -26,16 +26,8 @@ use std::time::Duration;
 use std::time::Instant;
 use std::{fmt, thread};
 
-mod loop_driver;
-use loop_driver::{BlockOnDriver, BlockOnIdleAction, PlainBlockOn};
-
 cfg_preempt! {
     mod preempt;
-}
-
-cfg_not_preempt! {
-    mod preempt_mock;
-    use preempt_mock as preempt;
 }
 
 /// Executes tasks on the current thread
@@ -126,6 +118,7 @@ struct Shared {
     /// This instant is used as the basis of task `scheduled_at` measurements.
     schedule_latency_start: Option<Instant>,
 
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
     /// Preemption state.
     preempt: preempt::SharedPreempt,
 }
@@ -175,7 +168,9 @@ impl CurrentThread {
 
         let schedule_latency_start = config.track_task_schedule_latency.then(Instant::now);
 
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
         let preempt = preempt::SharedPreempt::new(1, &config);
+
         let handle = Arc::new(Handle {
             name,
             task_hooks: TaskHooks {
@@ -195,6 +190,7 @@ impl CurrentThread {
                 scheduler_metrics: SchedulerMetrics::new(),
                 worker_metrics,
                 schedule_latency_start,
+                #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
                 preempt,
             },
             driver: driver_handle,
@@ -203,7 +199,11 @@ impl CurrentThread {
             local_tid,
         });
 
-        handle.shared.preempt.start_arc(&handle, &handle.shared.config, 1)?;
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        handle
+            .shared
+            .preempt
+            .start_arc(&handle, &handle.shared.config, 1)?;
 
         let core = AtomicCell::new(Some(Box::new(Core {
             tasks: VecDeque::with_capacity(INITIAL_CAPACITY),
@@ -280,8 +280,6 @@ impl CurrentThread {
     pub(crate) fn shutdown(&mut self, handle: &scheduler::Handle) {
         let handle = handle.as_current_thread();
 
-        handle.shared.preempt.unregister();
-
         // Avoid a double panic if we are currently panicking and
         // the lock may be poisoned.
 
@@ -331,8 +329,12 @@ fn shutdown2(mut core: Box<Core>, handle: &Handle) -> Box<Core> {
     while let Some(task) = handle.shared.inject.pop() {
         drop(task);
     }
-    handle.shared.preempt.close_demoted();
-    handle.shared.preempt.drain_demoted(drop);
+
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    {
+        handle.shared.preempt.close_demoted();
+        handle.shared.preempt.drain_demoted(drop);
+    }
 
     assert!(handle.shared.owned.is_empty());
 
@@ -412,145 +414,24 @@ impl Context {
         let schedule_latency_context = task
             .get_scheduled_at()
             .prepare(self.handle.shared.schedule_latency_start);
-        let task_schedule_latency = core.metrics.start_poll(schedule_latency_context);
+        let _task_schedule_latency = core.metrics.start_poll(schedule_latency_context);
+
+        #[cfg(tokio_unstable)]
+        let task_meta = task.task_meta(_task_schedule_latency);
 
         let (mut c, ()) = self.enter(core, || {
-            crate::task::coop::budget(|| self.poll_task(task, task_schedule_latency))
+            crate::task::coop::budget(|| {
+                #[cfg(tokio_unstable)]
+                self.handle.task_hooks.poll_start_callback(&task_meta);
+
+                task.run();
+
+                #[cfg(tokio_unstable)]
+                self.handle.task_hooks.poll_stop_callback(&task_meta);
+            })
         });
         c.metrics.end_poll();
         c
-    }
-
-    fn yield_to_driver<O, D: BlockOnDriver<O>>(
-        &self,
-        mut core: Box<Core>,
-        driver: &mut D,
-    ) -> Box<Core> {
-        core.metrics.end_processing_scheduled_tasks();
-        core = self.park_yield(core, &self.handle);
-        driver.on_driver_yield();
-        core.metrics.start_processing_scheduled_tasks();
-        core
-    }
-
-    fn block_on_loop<O, D: BlockOnDriver<O>>(
-        &self,
-        mut core: Box<Core>,
-        mut driver: D,
-    ) -> (Box<Core>, Option<O>) {
-        let handle = &self.handle;
-
-        core.metrics.start_processing_scheduled_tasks();
-
-        let out = 'outer: loop {
-            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-            if core.unhandled_panic {
-                break None;
-            }
-
-            let mut just_polled_driver = false;
-            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-            if driver.take_driver_poll_request() {
-                core = self.yield_to_driver(core, &mut driver);
-                just_polled_driver = true;
-            }
-            driver.on_outer_start(&core);
-
-            if driver.can_poll_root(self, &core) && handle.reset_woken() {
-                just_polled_driver = false;
-                let (c, maybe_out) = driver.poll_root(self, core);
-                core = c;
-                if let Some(v) = maybe_out {
-                    break Some(v);
-                }
-            }
-
-            for _ in 0..handle.shared.config.event_interval {
-                // Make sure we didn't hit an unhandled_panic
-                if core.unhandled_panic {
-                    break 'outer None;
-                }
-
-                #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-                if driver.take_driver_poll_request() {
-                    core = self.yield_to_driver(core, &mut driver);
-                    just_polled_driver = true;
-                    if driver.can_poll_root(self, &core) && handle.shared.woken.load(Acquire) {
-                        continue 'outer;
-                    }
-                }
-
-                #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-                if !driver.can_poll_ready() {
-                    just_polled_driver = false;
-                    let (c, maybe_out) = driver.run_next_preempted(self, core);
-                    core = c;
-                    if let Some(v) = maybe_out {
-                        break 'outer Some(v);
-                    }
-                    continue;
-                }
-
-                core.tick();
-
-                let entry = core.next_task(handle);
-
-                let task = match entry {
-                    Some(entry) => entry,
-                    None => match driver.idle_action(just_polled_driver) {
-                        BlockOnIdleAction::Park => {
-                            core.metrics.end_processing_scheduled_tasks();
-
-                            core = if self.has_pending_work(&core) {
-                                self.park_yield(core, handle)
-                            } else {
-                                self.park(core, handle)
-                            };
-
-                            core.metrics.start_processing_scheduled_tasks();
-
-                            // Try polling the `block_on` future next
-                            continue 'outer;
-                        }
-                        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-                        BlockOnIdleAction::RunPreempted { poll_driver } => {
-                            if poll_driver {
-                                core = self.yield_to_driver(core, &mut driver);
-                            }
-                            just_polled_driver = false;
-
-                            if driver.can_poll_ready()
-                                && ((driver.can_poll_root(self, &core)
-                                    && handle.shared.woken.load(Acquire))
-                                    || !core.tasks.is_empty()
-                                    || !handle.shared.inject.is_empty())
-                            {
-                                continue 'outer;
-                            }
-
-                            let (c, maybe_out) = driver.run_next_preempted(self, core);
-                            core = c;
-                            if let Some(v) = maybe_out {
-                                break 'outer Some(v);
-                            }
-                            continue;
-                        }
-                    },
-                };
-
-                just_polled_driver = false;
-                let task = handle.shared.owned.assert_owner(task);
-                core = driver.poll_ready_task(self, task, core);
-            }
-
-            // Yield to the driver, this drives the timer and pulls any
-            // pending I/O events.
-            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-            driver.clear_driver_poll_request();
-            core = self.yield_to_driver(core, &mut driver);
-        };
-
-        driver.finish(self, core, out)
     }
 
     /// Blocks the current thread until an event is received by the driver,
@@ -618,11 +499,14 @@ impl Context {
     }
 
     fn has_pending_work(&self, core: &Core) -> bool {
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        if self.handle.shared.preempt.has_demoted() {
+            return true;
+        }
         !core.tasks.is_empty()
             || !self.defer.is_empty()
             || self.handle.shared.woken.load(Acquire)
             || !self.handle.shared.inject.is_empty()
-            || self.handle.shared.preempt.has_demoted()
     }
 
     fn park_internal(
@@ -639,13 +523,13 @@ impl Context {
         let (mut core, ()) = self.enter(core, || {
             let driver = guard.driver.as_mut().unwrap();
             {
+                #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
                 let _park = handle.shared.preempt.park_guard(duration);
                 match duration {
                     Some(dur) => driver.park_timeout(&handle.driver, dur),
                     None => driver.park(&handle.driver),
                 }
             }
-
             self.defer.wake();
         });
 
@@ -761,15 +645,11 @@ impl Handle {
         use scheduler::Context::CurrentThread;
         use task::trace::trace_current_thread;
 
-        let (_exempt, _defer) = (
-            crate::loom::preempt::slot::exempt_guard(),
-            crate::loom::preempt::defer::guard(),
-        );
-
         let mut traces = vec![];
 
         // todo: how to make this work outside of a runtime context?
-        context::with_scheduler(|maybe_context| {
+        crate::loom::preempt::exempt_and_defer(|| {
+            context::with_scheduler(|maybe_context| {
             // drain the local queue
             let context = match maybe_context {
                 Some(CurrentThread(context)) if Arc::ptr_eq(self, &context.handle) => context,
@@ -794,6 +674,7 @@ impl Handle {
                 };
                 local.append(&mut core.tasks);
             }
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
             self.shared
                 .preempt
                 .drain_demoted(|task| local.push_back(task));
@@ -807,6 +688,7 @@ impl Handle {
             // the `yield_now` vector to be that large under normal circumstances.
             // Therefore, we free its allocation.
             wake_deferred_tasks_and_free(context);
+            });
         });
 
         dump::Dump::new(traces)
@@ -917,6 +799,7 @@ impl Schedule for Arc<Handle> {
             ));
         }
 
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
         let task = match preempt::try_schedule_sticky(self, task) {
             Ok(()) => return,
             Err(task) => task,
@@ -956,6 +839,10 @@ impl Schedule for Arc<Handle> {
     }
 
     cfg_preempt_fair! {
+        fn preemption_enabled(&self) -> bool {
+            self.shared.preempt.is_enabled()
+        }
+
         fn fast_poll_threshold(&self) -> Duration {
             self.shared.preempt.fast_poll_threshold()
         }
@@ -1082,18 +969,74 @@ struct CoreGuard<'a> {
 
 impl CoreGuard<'_> {
     #[track_caller]
-    fn block_on<F: Future>(self, future: Pin<&mut F>) -> F::Output {
-        let ret = self.enter(|core, context| {
+    fn block_on<F: Future>(self, mut future: Pin<&mut F>) -> F::Output {
+        let ret = self.enter(|mut core, context| {
             let waker = Handle::waker_ref(&context.handle);
-            match context.try_block_on_preempt(core, future, &waker) {
-                Ok(res) => res,
-                Err((core, future)) => context.block_on_loop(
-                    core,
-                    PlainBlockOn {
-                        future,
-                        waker: &waker,
-                    },
-                ),
+            #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+            if context.handle.shared.preempt.is_enabled() {
+                return context.block_on_preempt(core, future, &waker);
+            }
+            let mut cx = std::task::Context::from_waker(&waker);
+
+            core.metrics.start_processing_scheduled_tasks();
+
+            'outer: loop {
+                let handle = &context.handle;
+
+                if handle.reset_woken() {
+                    let (c, res) = context.enter(core, || {
+                        crate::task::coop::budget(|| future.as_mut().poll(&mut cx))
+                    });
+
+                    core = c;
+
+                    if let Ready(v) = res {
+                        return (core, Some(v));
+                    }
+                }
+
+                for _ in 0..handle.shared.config.event_interval {
+                    // Make sure we didn't hit an unhandled_panic
+                    if core.unhandled_panic {
+                        return (core, None);
+                    }
+
+                    core.tick();
+
+                    let entry = core.next_task(handle);
+
+                    let task = match entry {
+                        Some(entry) => entry,
+                        None => {
+                            core.metrics.end_processing_scheduled_tasks();
+
+                            core = if context.has_pending_work(&core) {
+                                context.park_yield(core, handle)
+                            } else {
+                                context.park(core, handle)
+                            };
+
+                            core.metrics.start_processing_scheduled_tasks();
+
+                            // Try polling the `block_on` future next
+                            continue 'outer;
+                        }
+                    };
+
+                    let task = context.handle.shared.owned.assert_owner(task);
+
+                    let c = context.run_task(task, core);
+
+                    core = c;
+                }
+
+                core.metrics.end_processing_scheduled_tasks();
+
+                // Yield to the driver, this drives the timer and pulls any
+                // pending I/O events.
+                core = context.park_yield(core, handle);
+
+                core.metrics.start_processing_scheduled_tasks();
             }
         });
 
@@ -1139,6 +1082,7 @@ impl Drop for CoreGuard<'_> {
             self.scheduler.notify.notify_one();
         }
 
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
         preempt::flush_deferred(&context.defer);
     }
 }

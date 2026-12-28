@@ -1,12 +1,15 @@
 use super::Stats;
+use crate::runtime::preempt::PreemptSliceMetrics;
 
-impl Stats {
-    pub(in super::super) fn inc_soft_preempt_count(&mut self) {
+impl PreemptSliceMetrics for Stats {
+    #[inline]
+    fn inc_soft_preempt_count(&mut self) {
         self.batch.inc_soft_preempt_count();
     }
 
     #[cfg(feature = "preempt-hard")]
-    pub(in super::super) fn inc_hard_preempt_count(&mut self) {
+    #[inline]
+    fn inc_hard_preempt_count(&mut self) {
         self.batch.inc_hard_preempt_count();
     }
 }

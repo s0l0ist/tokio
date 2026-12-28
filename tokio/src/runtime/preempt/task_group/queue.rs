@@ -9,7 +9,7 @@ use preempt_sched::wfq::{FairGroup, FairQueue, FairTaskGuard};
 /// Scheduler-erased `Notified<S>` backed by `Notified<()>` (an 8-byte
 /// `RawTask` whose `Drop` deallocates via the task's type-erased vtable).
 #[repr(transparent)]
-pub(in crate::runtime) struct ErasedNotified(Notified<()>);
+pub(crate) struct ErasedNotified(Notified<()>);
 
 // SAFETY: Only constructed from `Notified<S>` where `S: Schedule` (which is
 // `Send + Sync`), and `Task<()>::drop` uses the task header's vtable.
@@ -34,11 +34,24 @@ impl ErasedNotified {
     pub(in crate::runtime::preempt) unsafe fn into_notified<S: Schedule>(self) -> Notified<S> {
         unsafe { Notified::from_raw(self.0.into_raw()) }
     }
+
+    /// Borrows this type-erased notification as `&Notified<S>`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee this task was originally created for scheduler
+    /// `S`.
+    #[inline]
+    pub(in crate::runtime::preempt) unsafe fn as_notified_ref<S: Schedule>(&self) -> &Notified<S> {
+        // SAFETY: `ErasedNotified` and `Notified<S>` are both `#[repr(transparent)]`
+        // wrappers around `RawTask` (`NonNull<Header>`).
+        unsafe { &*(self as *const Self as *const Notified<S>) }
+    }
 }
 
 /// Scheduler-agnostic intrusive [`FairQueue`] for both ungrouped default
 /// demoted queues and per-[`TaskGroup`](super::TaskGroup) queues.
-pub(in crate::runtime) struct GroupQueue {
+pub(crate) struct GroupQueue {
     runtime_id: Option<crate::runtime::Id>,
     queue: Inject<()>,
 }
@@ -96,11 +109,11 @@ impl FairQueue for GroupQueue {
 ///
 /// Intentionally holds no strong `Arc<Handle>` so storing `FairTaskGuard` on
 /// `task::Header` cannot form a reference cycle with `OwnedTasks`.
-pub(in crate::runtime) type TaskGroupInner = FairGroup<GroupQueue>;
+pub(crate) type TaskGroupInner = FairGroup<GroupQueue>;
 
 /// Owned 8-byte slot stored in `task::Header` that keeps `active_tasks`
 /// balanced on task deallocation (including abort, panic, and shutdown).
-pub(in crate::runtime) type TaskGroupSlot = FairTaskGuard<GroupQueue>;
+pub(crate) type TaskGroupSlot = FairTaskGuard<GroupQueue>;
 
 const _: () = {
     assert!(std::mem::size_of::<Option<TaskGroupSlot>>() == std::mem::size_of::<*const ()>());

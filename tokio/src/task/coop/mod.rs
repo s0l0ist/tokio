@@ -96,11 +96,6 @@ cfg_preempt! {
     pub(crate) use self::preempt::{should_preempt, was_preempted};
 }
 
-cfg_not_preempt! {
-    mod preempt_mock;
-    use self::preempt_mock as preempt;
-}
-
 /// Opaque type tracking the amount of "work" a task may still do before
 /// yielding back to the scheduler.
 #[derive(Debug, Copy, Clone)]
@@ -122,7 +117,7 @@ impl Budget {
     ///
     /// Note that as more yield points are added in the ecosystem, this value
     /// will probably also have to be raised.
-    pub(crate) const fn initial() -> Budget {
+    const fn initial() -> Budget {
         Budget(Some(128))
     }
 
@@ -131,45 +126,8 @@ impl Budget {
         Budget(None)
     }
 
-    pub(crate) fn has_remaining(self) -> bool {
+    fn has_remaining(self) -> bool {
         self.0.is_none_or(|budget| budget > 0)
-    }
-
-    /// Runs `f` with this budget, returning both `f`'s output and the remaining
-    /// budget while restoring the outer budget in a single exit TLS touch (and
-    /// safely on unwind).
-    #[cfg(all(tokio_unstable, feature = "preempt", feature = "rt-multi-thread", not(loom)))]
-    #[inline(always)]
-    pub(crate) fn run_returning_remaining<R>(self, f: impl FnOnce() -> R) -> (R, Self) {
-        let guard = BudgetResetGuard::enter(self);
-        let ret = f();
-        let remaining = guard
-            .map(BudgetResetGuard::finish)
-            .unwrap_or(Budget::unconstrained());
-        (ret, remaining)
-    }
-}
-
-struct BudgetResetGuard(Budget);
-
-impl Drop for BudgetResetGuard {
-    fn drop(&mut self) {
-        let _ = context::budget(|cell| cell.set(self.0));
-    }
-}
-
-impl BudgetResetGuard {
-    #[inline(always)]
-    fn enter(budget: Budget) -> Result<Self, crate::loom::thread::AccessError> {
-        context::budget(|cell| Self(cell.replace(budget)))
-    }
-
-    #[cfg(all(tokio_unstable, feature = "preempt", feature = "rt-multi-thread", not(loom)))]
-    #[inline(always)]
-    fn finish(self) -> Budget {
-        let prev = self.0;
-        std::mem::forget(self);
-        context::budget(|cell| cell.replace(prev)).unwrap_or(Budget::unconstrained())
     }
 }
 
@@ -189,12 +147,15 @@ pub(crate) fn with_unconstrained<R>(f: impl FnOnce() -> R) -> R {
 
 #[inline(always)]
 fn with_budget<R>(budget: Budget, f: impl FnOnce() -> R) -> R {
-    #[allow(unused_variables)]
-    let maybe_guard = BudgetResetGuard::enter(budget);
-
-    // The function is called regardless even if the budget is not successfully
-    // set due to the thread-local being destroyed.
-    f()
+    crate::loom::preempt::tls::run_scoped(
+        || context::budget(|cell| cell.replace(budget)),
+        |prev| {
+            if let Ok(prev) = prev {
+                let _ = context::budget(|cell| cell.set(prev));
+            }
+        },
+        f,
+    )
 }
 
 /// Returns `true` if there is still budget left on the task.
@@ -251,9 +212,15 @@ fn with_budget<R>(budget: Budget, f: impl FnOnce() -> R) -> R {
 #[inline(always)]
 #[cfg_attr(docsrs, doc(cfg(feature = "rt")))]
 pub fn has_budget_remaining() -> bool {
+    #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+    {
+        preempt::has_budget_remaining()
+    }
+
+    #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
     // If the current budget cannot be accessed due to the thread-local being
     // shutdown, then we assume there is budget remaining.
-    preempt::has_budget_remaining()
+    context::budget(|cell| cell.get().has_remaining()).unwrap_or(true)
 }
 
 cfg_rt_multi_thread! {
@@ -301,9 +268,6 @@ cfg_coop! {
         /// progress. This prevents the task budget from being restored to the value
         /// it had prior to obtaining this instance when it is dropped.
         pub fn made_progress(&self) {
-            if !self.0.get().is_unconstrained() {
-                preempt::on_progress();
-            }
             self.0.set(Budget::unconstrained());
         }
     }
@@ -374,21 +338,14 @@ cfg_coop! {
     /// ```
     #[inline]
     pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<RestoreOnPending> {
-        preempt::with_budget_and_preempt(|cell, view| {
+        #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
+        {
+            preempt::poll_proceed(cx)
+        }
+
+        #[cfg(not(all(tokio_unstable, feature = "preempt", not(loom))))]
+        context::budget(|cell| {
             let mut budget = cell.get();
-
-            if !budget.has_remaining() {
-                register_waker(cx);
-                return Poll::Pending;
-            }
-
-            if !budget.is_unconstrained() && view.should_yield_after_progress() {
-                // Wake directly so the task harness invokes `Schedule::yield_now`
-                // while soft preemption is still latched, routing the task into
-                // the scheduler's demoted queue without going through `defer`.
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
 
             let decrement = budget.decrement();
 

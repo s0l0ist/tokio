@@ -162,7 +162,7 @@ pub struct Builder {
 
     /// Runtime task preemption configuration.
     #[cfg(all(tokio_unstable, feature = "preempt", not(loom)))]
-    pub(super) preemption: Option<crate::runtime::PreemptionConfig>,
+    pub(super) preemption: Option<crate::runtime::preempt::PreemptionConfig>,
 }
 
 cfg_unstable! {

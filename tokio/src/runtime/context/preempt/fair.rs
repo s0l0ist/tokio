@@ -4,7 +4,7 @@ use super::super::CONTEXT;
 #[inline]
 pub(in crate::runtime) fn has_current_task_group() -> bool {
     CONTEXT
-        .try_with(|ctx| ctx.poll.current_task_group.get().is_some())
+        .try_with(|ctx| ctx.current_task_group.get().is_some())
         .unwrap_or(false)
 }
 
@@ -19,7 +19,7 @@ pub(in crate::runtime) unsafe fn set_current_task_group(
     group: Option<*const crate::runtime::preempt::task_group::TaskGroupInner>,
 ) -> Option<*const crate::runtime::preempt::task_group::TaskGroupInner> {
     CONTEXT
-        .try_with(|ctx| ctx.poll.current_task_group.replace(group))
+        .try_with(|ctx| ctx.current_task_group.replace(group))
         .unwrap_or(None)
 }
 
@@ -28,7 +28,7 @@ pub(in crate::runtime) unsafe fn set_current_task_group(
 pub(in crate::runtime) fn current_task_group(
 ) -> Option<crate::loom::sync::Arc<crate::runtime::preempt::task_group::TaskGroupInner>> {
     let ptr = CONTEXT
-        .try_with(|ctx| ctx.poll.current_task_group.get())
+        .try_with(|ctx| ctx.current_task_group.get())
         .ok()??;
     // SAFETY: `ptr` was installed from `Arc::as_ptr` of a live
     // `TaskGroupSlot` on the currently polling task's `Header`, which
