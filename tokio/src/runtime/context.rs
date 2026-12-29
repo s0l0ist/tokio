@@ -40,7 +40,10 @@ cfg_rt! {
     }
 
     cfg_preempt_fair! {
-        pub(super) use self::preempt::{current_task_group, enter_task_poll, exit_task_poll};
+        pub(super) use self::preempt::{
+            current_task_group, enter_task_poll, exit_task_poll, inherited_task_group,
+            without_task_group,
+        };
         pub(crate) use self::preempt::{set_poll_unconstrained_pending, FairPollTls};
         #[cfg(all(test, feature = "preempt-hard"))]
         pub(crate) use self::preempt::replace_fair_poll_tls;

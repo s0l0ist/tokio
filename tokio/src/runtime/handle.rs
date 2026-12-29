@@ -36,6 +36,13 @@ pub struct EnterGuard<'a> {
     _handle_lifetime: PhantomData<&'a Handle>,
 }
 
+#[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+enum SpawnGroup {
+    Inherit,
+    Explicit(crate::loom::sync::Arc<crate::runtime::preempt::task_group::TaskGroupInner>),
+    Ungrouped,
+}
+
 impl Handle {
     /// Enters the runtime context. This allows you to construct types that must
     /// have an executor available on creation such as [`Sleep`] or
@@ -385,7 +392,7 @@ impl Handle {
             future,
             meta,
             #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-            None,
+            SpawnGroup::Inherit,
         )
     }
 
@@ -401,7 +408,21 @@ impl Handle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.spawn_named_inner(future, meta, Some(group))
+        self.spawn_named_inner(future, meta, SpawnGroup::Explicit(group))
+    }
+
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    #[track_caller]
+    pub(crate) fn spawn_named_ungrouped<F>(
+        &self,
+        future: F,
+        meta: SpawnMeta<'_>,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_named_inner(future, meta, SpawnGroup::Ungrouped)
     }
 
     #[track_caller]
@@ -409,8 +430,7 @@ impl Handle {
         &self,
         future: F,
         meta: SpawnMeta<'_>,
-        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-        group: Option<crate::loom::sync::Arc<crate::runtime::preempt::task_group::TaskGroupInner>>,
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))] group: SpawnGroup,
     ) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -433,9 +453,15 @@ impl Handle {
         #[cfg(all(tokio_unstable, feature = "tracing"))]
         let future = crate::util::trace::task(future, "task", meta, id.as_u64());
         #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
-        if let Some(group) = group {
-            return self.inner.spawn_in_group(future, id, meta.spawned_at, group);
+        match group {
+            SpawnGroup::Inherit => self.inner.spawn(future, id, meta.spawned_at),
+            SpawnGroup::Explicit(group) => {
+                self.inner
+                    .spawn_in_group(future, id, meta.spawned_at, group)
+            }
+            SpawnGroup::Ungrouped => self.inner.spawn_ungrouped(future, id, meta.spawned_at),
         }
+        #[cfg(not(all(tokio_unstable, feature = "preempt-fair", not(loom))))]
         self.inner.spawn(future, id, meta.spawned_at)
     }
 
@@ -520,12 +546,7 @@ impl Handle {
     ///
     /// [`Id`]: struct@crate::runtime::Id
     pub fn id(&self) -> runtime::Id {
-        let owned_id = match &self.inner {
-            scheduler::Handle::CurrentThread(handle) => handle.owned_id(),
-            #[cfg(feature = "rt-multi-thread")]
-            scheduler::Handle::MultiThread(handle) => handle.owned_id(),
-        };
-        runtime::Id::new(owned_id)
+        self.inner.id()
     }
 
     /// Returns the name of the current `Runtime`.

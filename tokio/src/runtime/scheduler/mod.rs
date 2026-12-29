@@ -160,7 +160,31 @@ cfg_rt! {
             }
         }
 
+        pub(crate) fn id(&self) -> crate::runtime::Id {
+            let owned_id = match self {
+                Handle::CurrentThread(handle) => handle.owned_id(),
+                #[cfg(feature = "rt-multi-thread")]
+                Handle::MultiThread(handle) => handle.owned_id(),
+            };
+            crate::runtime::Id::new(owned_id)
+        }
+
+        #[track_caller]
         pub(crate) fn spawn<F>(&self, future: F, id: Id, spawned_at: SpawnLocation) -> JoinHandle<F::Output>
+        where
+            F: Future + Send + 'static,
+            F::Output: Send + 'static,
+        {
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            if let Some(group) = crate::runtime::context::inherited_task_group(self.id()) {
+                return self.spawn_in_group(future, id, spawned_at, group);
+            }
+
+            self.spawn_ungrouped(future, id, spawned_at)
+        }
+
+        #[track_caller]
+        pub(crate) fn spawn_ungrouped<F>(&self, future: F, id: Id, spawned_at: SpawnLocation) -> JoinHandle<F::Output>
         where
             F: Future + Send + 'static,
             F::Output: Send + 'static,

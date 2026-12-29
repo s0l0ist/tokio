@@ -53,6 +53,7 @@ impl ErasedNotified {
 /// demoted queues and per-[`TaskGroup`](super::TaskGroup) queues.
 pub(crate) struct GroupQueue {
     runtime_id: Option<crate::runtime::Id>,
+    inherit_on_spawn: bool,
     queue: Inject<()>,
 }
 
@@ -60,14 +61,25 @@ impl GroupQueue {
     pub(in crate::runtime::preempt) fn new(runtime_id: Option<crate::runtime::Id>) -> Self {
         Self {
             runtime_id,
+            inherit_on_spawn: false,
             queue: Inject::new(),
         }
     }
 
+    pub(in crate::runtime::preempt) fn with_inherit_on_spawn(mut self, inherit: bool) -> Self {
+        self.inherit_on_spawn = inherit;
+        self
+    }
+
     #[inline]
-    pub(super) fn runtime_id(&self) -> crate::runtime::Id {
+    pub(in crate::runtime) fn runtime_id(&self) -> crate::runtime::Id {
         self.runtime_id
             .expect("TaskGroup queue always carries a runtime_id")
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn inherit_on_spawn(&self) -> bool {
+        self.inherit_on_spawn
     }
 }
 

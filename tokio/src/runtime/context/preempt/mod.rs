@@ -16,7 +16,8 @@ cfg_preempt_fair! {
     #[cfg(all(test, feature = "preempt-hard"))]
     pub(crate) use self::fair::replace_fair_poll_tls;
     pub(in crate::runtime) use self::fair::{
-        current_task_group, enter_task_poll, exit_task_poll,
+        current_task_group, enter_task_poll, exit_task_poll, inherited_task_group,
+        without_task_group,
     };
 }
 

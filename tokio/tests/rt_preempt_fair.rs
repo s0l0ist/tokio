@@ -15,13 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::runtime::preempt::ClockMode;
-#[cfg(feature = "preempt-hard")]
-use tokio::runtime::TaskGroup;
-use tokio::runtime::{Builder, PreemptionConfig, TaskGroupConfig};
+use tokio::runtime::{Builder, PreemptionConfig, TaskGroup, TaskGroupConfig};
 use tokio::sync::mpsc;
-use tokio::task::coop;
-#[cfg(feature = "preempt-hard")]
-use tokio::task::JoinSet;
+use tokio::task::{coop, JoinSet};
 
 fn spin_for(dur: Duration) {
     let start = Instant::now();
@@ -1317,6 +1313,659 @@ fn long_demoted_turn_without_yield_now_earns_proportional_ready_budget() {
                 completed_before_hog.load(Ordering::SeqCst),
                 10,
                 "expected 50ms demoted turn to earn enough ready budget for all 10 x 2ms ready tasks ahead of re-woken hog (is_mt={is_mt})"
+            );
+        });
+    }
+}
+
+#[test]
+fn task_group_inherit_on_spawn_opt_in_and_escape_hatches() {
+    #[cfg(feature = "preempt-hard")]
+    let modes: &[bool] = &[false, true];
+    #[cfg(not(feature = "preempt-hard"))]
+    let modes: &[bool] = &[false];
+
+    for &is_hard in modes {
+        for is_mt in [false, true] {
+            #[cfg(feature = "preempt-hard")]
+            let cfg = if is_hard {
+                hard_only_cfg(3)
+            } else {
+                soft_cfg(2)
+            };
+            #[cfg(not(feature = "preempt-hard"))]
+            let cfg = soft_cfg(2);
+
+            let rt = build_rt(is_mt, 2, cfg);
+            rt.block_on(async {
+                let handle = tokio::runtime::Handle::current();
+
+                // 1. Default `TaskGroupConfig::new()` does NOT inherit on plain spawns.
+                let non_inheriting = handle.create_task_group(TaskGroupConfig::new().weight(150));
+                assert!(!non_inheriting.inherits_on_spawn());
+                assert!(format!("{non_inheriting:?}").contains("inherit_on_spawn: false"));
+
+                non_inheriting
+                    .spawn({
+                        let h = handle.clone();
+                        let g_ref = non_inheriting.clone();
+                        async move {
+                            assert!(TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_ref)));
+
+                            assert!(tokio::spawn(async { TaskGroup::try_current().is_none() })
+                                .await
+                                .unwrap());
+                            assert!(h
+                                .spawn(async { TaskGroup::try_current().is_none() })
+                                .await
+                                .unwrap());
+
+                            let mut set = JoinSet::new();
+                            set.spawn(async { TaskGroup::try_current().is_none() });
+                            set.spawn_on(async { TaskGroup::try_current().is_none() }, &h);
+                            while let Some(res) = set.join_next().await {
+                                assert!(res.unwrap());
+                            }
+
+                            #[cfg(feature = "tracing")]
+                            {
+                                let b1 = tokio::task::Builder::new()
+                                    .name("non-inh-1")
+                                    .spawn(async { TaskGroup::try_current().is_none() })
+                                    .unwrap()
+                                    .await
+                                    .unwrap();
+                                assert!(b1);
+
+                                let b2 = tokio::task::Builder::new()
+                                    .name("non-inh-2")
+                                    .spawn_on(async { TaskGroup::try_current().is_none() }, &h)
+                                    .unwrap()
+                                    .await
+                                    .unwrap();
+                                assert!(b2);
+
+                                let mut bset = JoinSet::new();
+                                bset.build_task()
+                                    .name("non-inh-js-1")
+                                    .spawn(async { TaskGroup::try_current().is_none() })
+                                    .unwrap();
+                                bset.build_task()
+                                    .name("non-inh-js-2")
+                                    .spawn_on(async { TaskGroup::try_current().is_none() }, &h)
+                                    .unwrap();
+                                while let Some(res) = bset.join_next().await {
+                                    assert!(res.unwrap());
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+
+                // 2. Opt-in `inherit_on_spawn(true)` propagates transitively across
+                //    every plain `Send` spawn entry point, including after hard suspension.
+                let inheriting = handle.create_task_group(
+                    TaskGroupConfig::new()
+                        .weight(250)
+                        .inherit_on_spawn(true),
+                );
+                assert!(inheriting.inherits_on_spawn());
+                assert!(format!("{inheriting:?}").contains("inherit_on_spawn: true"));
+
+                let sibling_ran = Arc::new(AtomicBool::new(false));
+                let sibling_flag = Arc::clone(&sibling_ran);
+                let explicit_other = handle.create_task_group(TaskGroupConfig::new().weight(100));
+
+                let inheriting_task = inheriting.spawn({
+                        let h = handle.clone();
+                        let g_ref = inheriting.clone();
+                        let other_ref = explicit_other.clone();
+                        async move {
+                            if is_hard {
+                                // Spin until hard preemption lets `companion` run.
+                                let start = Instant::now();
+                                while !sibling_flag.load(Ordering::SeqCst)
+                                    && start.elapsed() < Duration::from_millis(500)
+                                {
+                                    spin_for(Duration::from_millis(1));
+                                }
+                                assert!(
+                                    sibling_flag.load(Ordering::SeqCst),
+                                    "expected companion to run via hard preemption (is_mt={is_mt})"
+                                );
+                            }
+
+                            assert!(TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_ref)));
+
+                            // Transitive inheritance: parent -> child -> grandchild via `tokio::spawn`.
+                            let g_c = g_ref.clone();
+                            let grandchild_ok = tokio::spawn(async move {
+                                assert!(TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_c)));
+                                tokio::spawn(async move {
+                                    TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_c))
+                                })
+                                .await
+                                .unwrap()
+                            })
+                            .await
+                            .unwrap();
+                            assert!(grandchild_ok);
+
+                            // `Handle::spawn` on same runtime inherits.
+                            let g_h = g_ref.clone();
+                            assert!(h
+                                .spawn(async move {
+                                    TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_h))
+                                })
+                                .await
+                                .unwrap());
+
+                            // `JoinSet::spawn` and `JoinSet::spawn_on` (same runtime) inherit.
+                            let mut set = JoinSet::new();
+                            let g_j1 = g_ref.clone();
+                            set.spawn(async move {
+                                TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_j1))
+                            });
+                            let g_j2 = g_ref.clone();
+                            set.spawn_on(
+                                async move {
+                                    TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_j2))
+                                },
+                                &h,
+                            );
+                            while let Some(res) = set.join_next().await {
+                                assert!(res.unwrap());
+                            }
+
+                            // `task::Builder` and `JoinSet::build_task` inherit.
+                            #[cfg(feature = "tracing")]
+                            {
+                                let g_b1 = g_ref.clone();
+                                let ok1 = tokio::task::Builder::new()
+                                    .name("inh-1")
+                                    .spawn(async move {
+                                        TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_b1))
+                                    })
+                                    .unwrap()
+                                    .await
+                                    .unwrap();
+                                assert!(ok1);
+
+                                let g_b2 = g_ref.clone();
+                                let ok2 = tokio::task::Builder::new()
+                                    .name("inh-2")
+                                    .spawn_on(
+                                        async move {
+                                            TaskGroup::try_current()
+                                                .is_some_and(|g| g.ptr_eq(&g_b2))
+                                        },
+                                        &h,
+                                    )
+                                    .unwrap()
+                                    .await
+                                    .unwrap();
+                                assert!(ok2);
+
+                                let mut bset = JoinSet::new();
+                                let g_bj1 = g_ref.clone();
+                                bset.build_task()
+                                    .name("inh-js-1")
+                                    .spawn(async move {
+                                        TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_bj1))
+                                    })
+                                    .unwrap();
+                                let g_bj2 = g_ref.clone();
+                                bset.build_task()
+                                    .name("inh-js-2")
+                                    .spawn_on(
+                                        async move {
+                                            TaskGroup::try_current()
+                                                .is_some_and(|g| g.ptr_eq(&g_bj2))
+                                        },
+                                        &h,
+                                    )
+                                    .unwrap();
+                                while let Some(res) = bset.join_next().await {
+                                    assert!(res.unwrap());
+                                }
+                            }
+
+                            // Explicit group spawn overrides inheritance cleanly.
+                            let o1 = other_ref.clone();
+                            let override_ok = h
+                                .spawn_in_group(&other_ref, async move {
+                                    assert!(
+                                        TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&o1))
+                                    );
+                                    // `other_ref` is non-inheriting, so its plain child is ungrouped.
+                                    tokio::spawn(async { TaskGroup::try_current().is_none() })
+                                        .await
+                                        .unwrap()
+                                })
+                                .await
+                                .unwrap();
+                            assert!(override_ok);
+
+                            // 3. Explicit escape hatches break inheritance cleanly.
+                            let ungrouped_h = h
+                                .spawn_ungrouped(async {
+                                    assert!(TaskGroup::try_current().is_none());
+                                    tokio::spawn(async { TaskGroup::try_current().is_none() })
+                                        .await
+                                        .unwrap()
+                                })
+                                .await
+                                .unwrap();
+                            assert!(ungrouped_h);
+
+                            let mut uset = JoinSet::new();
+                            uset.spawn_ungrouped(async { TaskGroup::try_current().is_none() });
+                            uset.spawn_ungrouped_on(
+                                async { TaskGroup::try_current().is_none() },
+                                &h,
+                            );
+                            while let Some(res) = uset.join_next().await {
+                                assert!(res.unwrap());
+                            }
+
+                            // Synchronous scoped escape hatch `TaskGroup::without_current`.
+                            let (scoped_task, mut scoped_set) = TaskGroup::without_current(|| {
+                                assert!(TaskGroup::try_current().is_none());
+                                // Nested `without_current` stays clean.
+                                TaskGroup::without_current(|| {
+                                    assert!(TaskGroup::try_current().is_none());
+                                });
+                                assert!(TaskGroup::try_current().is_none());
+                                let jh = tokio::spawn(async { TaskGroup::try_current().is_none() });
+                                let mut s = JoinSet::new();
+                                s.spawn(async { TaskGroup::try_current().is_none() });
+                                (jh, s)
+                            });
+                            // Outer task's group is restored immediately.
+                            assert!(TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_ref)));
+                            assert!(scoped_task.await.unwrap());
+                            assert!(scoped_set.join_next().await.unwrap().unwrap());
+
+                            // Panic inside `without_current` still restores the outer group.
+                            #[cfg(panic = "unwind")]
+                            {
+                                let panicked = catch_unwind(AssertUnwindSafe(|| {
+                                    TaskGroup::without_current(|| {
+                                        assert!(TaskGroup::try_current().is_none());
+                                        panic!("unwind inside without_current");
+                                    });
+                                }));
+                                assert!(panicked.is_err());
+                                assert!(
+                                    TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_ref))
+                                );
+                            }
+
+                            // Nested `LocalSet::spawn_local` inside `block_in_place`
+                            // stays ungrouped and preserves the outer task's group.
+                            if is_mt {
+                                let local_ok = tokio::task::block_in_place(|| {
+                                    let local = tokio::task::LocalSet::new();
+                                    h.block_on(local.run_until(async {
+                                        tokio::task::spawn_local(async {
+                                            TaskGroup::try_current().is_none()
+                                        })
+                                        .await
+                                        .unwrap()
+                                    }))
+                                });
+                                assert!(local_ok);
+                                assert!(
+                                    TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_ref))
+                                );
+                            }
+                        }
+                    });
+
+                // Spawn `companion` *after* `inheriting_task` so on
+                // `current_thread`, `inheriting_task` runs first and genuinely
+                // hard-preempts to let `companion` execute.
+                if is_hard {
+                    let flag = Arc::clone(&sibling_ran);
+                    let companion = tokio::spawn(async move {
+                        assert!(TaskGroup::try_current().is_none());
+                        flag.store(true, Ordering::SeqCst);
+                    });
+                    companion.await.unwrap();
+                }
+                inheriting_task.await.unwrap();
+
+                // All task headers in `inheriting` deallocate cleanly (active_tasks -> 0).
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while inheriting.active_tasks() != 0 && Instant::now() < deadline {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(inheriting.active_tasks(), 0, "is_mt={is_mt}, is_hard={is_hard}");
+            });
+        }
+    }
+}
+
+#[test]
+fn task_group_inherit_on_spawn_cross_runtime_isolation() {
+    for is_mt in [false, true] {
+        let rt_a = build_rt(is_mt, 2, soft_cfg(2));
+        let rt_b = build_rt(is_mt, 2, soft_cfg(2));
+        let handle_b = rt_b.handle().clone();
+
+        // Drive `rt_b` on a dedicated thread so `current_thread` runtimes poll
+        // tasks spawned onto `handle_b` while `rt_a` is blocked in `block_on`.
+        let (stop_b_tx, stop_b_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt_b_thread = std::thread::spawn(move || {
+            rt_b.block_on(async {
+                let _ = stop_b_rx.await;
+            });
+            drop(rt_b);
+        });
+
+        rt_a.block_on(async {
+            let handle_a = tokio::runtime::Handle::current();
+            let group_a = handle_a.create_task_group(
+                TaskGroupConfig::new()
+                    .weight(200)
+                    .inherit_on_spawn(true),
+            );
+
+            let hb = handle_b.clone();
+            let g_ref = group_a.clone();
+            group_a
+                .spawn(async move {
+                    assert!(TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_ref)));
+
+                    // `other_rt_handle.spawn(...)` stays ungrouped on `rt_b`.
+                    let via_handle = hb
+                        .spawn(async { TaskGroup::try_current().is_none() })
+                        .await
+                        .unwrap();
+                    assert!(via_handle);
+
+                    // `JoinSet::spawn_on(..., &other_rt_handle)` stays ungrouped on `rt_b`.
+                    let mut set = JoinSet::new();
+                    set.spawn_on(async { TaskGroup::try_current().is_none() }, &hb);
+                    assert!(set.join_next().await.unwrap().unwrap());
+
+                    // `other_rt_handle.enter()` + plain `tokio::spawn` stays ungrouped on `rt_b`.
+                    let via_enter = {
+                        let _enter = hb.enter();
+                        assert!(TaskGroup::try_current().is_none());
+                        tokio::spawn(async { TaskGroup::try_current().is_none() })
+                    }
+                    .await
+                    .unwrap();
+                    assert!(via_enter);
+                    assert!(TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_ref)));
+
+                    // `task::Builder::spawn_on` onto `rt_b` stays ungrouped on `rt_b`.
+                    #[cfg(feature = "tracing")]
+                    {
+                        let via_builder = tokio::task::Builder::new()
+                            .name("cross-rt")
+                            .spawn_on(async { TaskGroup::try_current().is_none() }, &hb)
+                            .unwrap()
+                            .await
+                            .unwrap();
+                        assert!(via_builder);
+                    }
+                })
+                .await
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while group_a.active_tasks() != 0 && Instant::now() < deadline {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(group_a.active_tasks(), 0, "is_mt={is_mt}");
+        });
+
+        let _ = stop_b_tx.send(());
+        rt_b_thread.join().unwrap();
+        drop(rt_a);
+    }
+}
+
+#[cfg(feature = "preempt-hard")]
+#[test]
+fn task_group_without_current_preserves_hard_preemption_sticky_demotion() {
+    for is_mt in [false, true] {
+        let rt = build_rt(is_mt, 1, staged_cfg(1, 3));
+        let metrics = rt.metrics();
+
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let group = handle.create_task_group(
+                TaskGroupConfig::new()
+                    .weight(100)
+                    .inherit_on_spawn(true),
+            );
+
+            let (tx, mut rx) = mpsc::channel::<()>(4);
+            let (done_tx, mut done_rx) = mpsc::channel::<()>(4);
+            let companion_ran = Arc::new(AtomicBool::new(false));
+            let companion_flag = Arc::clone(&companion_ran);
+            let g_ref = group.clone();
+
+            let worker = group.spawn(async move {
+                let child = TaskGroup::without_current(|| {
+                    // Hard-preempt while `without_current` is active so the
+                    // RAII drop guard runs after resume and must preserve
+                    // `FairPollTls::hard_suspended`.
+                    let start = Instant::now();
+                    while !companion_flag.load(Ordering::SeqCst)
+                        && start.elapsed() < Duration::from_millis(500)
+                    {
+                        spin_for(Duration::from_millis(1));
+                    }
+                    assert!(
+                        TaskGroup::try_current().is_none(),
+                        "expected `without_current` to survive hard suspension (is_mt={is_mt})"
+                    );
+                    tokio::spawn(async { TaskGroup::try_current().is_none() })
+                });
+                // Outer group restored immediately after `without_current`.
+                assert!(TaskGroup::try_current().is_some_and(|g| g.ptr_eq(&g_ref)));
+                assert!(
+                    companion_flag.load(Ordering::SeqCst),
+                    "expected companion to run via hard preemption (is_mt={is_mt})"
+                );
+
+                // Park on channel so `exit_task_poll` observes `hard_suspended == true`
+                // and marks this task sticky `cpu_bound`.
+                done_tx.try_send(()).unwrap();
+                rx.recv().await.unwrap();
+                assert!(child.await.unwrap());
+                done_tx.try_send(()).unwrap();
+            });
+
+            let companion = tokio::spawn(async move {
+                assert!(TaskGroup::try_current().is_none());
+                companion_ran.store(true, Ordering::SeqCst);
+            });
+
+            companion.await.unwrap();
+            done_rx.recv().await.unwrap();
+
+            // Next channel wake must route straight into `DemotedQueue`,
+            // proving `without_current`'s drop guard did not clobber
+            // `hard_suspended`.
+            tx.send(()).await.unwrap();
+            assert!(
+                metrics.demoted_queue_depth() >= 1,
+                "expected hard suspension inside `without_current` to retain sticky MLFQ demotion (is_mt={is_mt})"
+            );
+            done_rx.recv().await.unwrap();
+            worker.await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn task_group_inherit_on_spawn_wfq_fairness_via_plain_join_set() {
+    // Soft preemption: an inheriting heavy group fanning out 16 children via
+    // plain `JoinSet::spawn` (modeling an opaque third-party library) must
+    // share CPU proportionally with a competing light group.
+    for is_mt in [false, true] {
+        let workers = if is_mt { 2 } else { 1 };
+        let rt = build_rt(is_mt, workers, soft_cfg(2));
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let heavy = handle.create_task_group(
+                TaskGroupConfig::new()
+                    .weight(100)
+                    .inherit_on_spawn(true),
+            );
+            let light = handle.create_task_group(
+                TaskGroupConfig::new()
+                    .weight(300)
+                    .inherit_on_spawn(true),
+            );
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let heavy_work = Arc::new(AtomicU64::new(0));
+            let light_work = Arc::new(AtomicU64::new(0));
+
+            let heavy_driver = heavy.spawn({
+                let stop = Arc::clone(&stop);
+                let work = Arc::clone(&heavy_work);
+                async move {
+                    let mut set = JoinSet::new();
+                    for _ in 0..16 {
+                        let stop = Arc::clone(&stop);
+                        let work = Arc::clone(&work);
+                        set.spawn(async move {
+                            while !stop.load(Ordering::Relaxed) {
+                                spin_for(Duration::from_micros(250));
+                                work.fetch_add(1, Ordering::Relaxed);
+                                coop::consume_budget().await;
+                            }
+                        });
+                    }
+                    while let Some(res) = set.join_next().await {
+                        res.unwrap();
+                    }
+                }
+            });
+
+            let light_driver = light.spawn({
+                let stop = Arc::clone(&stop);
+                let work = Arc::clone(&light_work);
+                async move {
+                    let mut set = JoinSet::new();
+                    for _ in 0..2 {
+                        let stop = Arc::clone(&stop);
+                        let work = Arc::clone(&work);
+                        set.spawn(async move {
+                            while !stop.load(Ordering::Relaxed) {
+                                spin_for(Duration::from_micros(250));
+                                work.fetch_add(1, Ordering::Relaxed);
+                                coop::consume_budget().await;
+                            }
+                        });
+                    }
+                    while let Some(res) = set.join_next().await {
+                        res.unwrap();
+                    }
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            stop.store(true, Ordering::Relaxed);
+            heavy_driver.await.unwrap();
+            light_driver.await.unwrap();
+
+            let cpu_h = heavy.cpu_time().as_secs_f64();
+            let cpu_l = light.cpu_time().as_secs_f64();
+            let ratio = cpu_l / cpu_h.max(1e-9);
+            assert!(
+                heavy.cpu_time() > Duration::from_millis(10) && light.cpu_time() > Duration::from_millis(10),
+                "expected plain JoinSet children to bill CPU to their inherited groups (cpu_h={:?}, cpu_l={:?}, is_mt={is_mt})",
+                heavy.cpu_time(),
+                light.cpu_time(),
+            );
+            assert!(
+                (1.6..=5.0).contains(&ratio),
+                "expected ~3:1 CPU ratio for inheriting light (w=300, 2 JoinSet tasks) vs heavy (w=100, 16 JoinSet tasks), got {:.2}x (cpu_h={:?}, cpu_l={:?}, work_h={}, work_l={}, is_mt={is_mt})",
+                ratio,
+                heavy.cpu_time(),
+                light.cpu_time(),
+                heavy_work.load(Ordering::Relaxed),
+                light_work.load(Ordering::Relaxed),
+            );
+        });
+    }
+
+    // Hard preemption: 5 non-yielding children fanned out via plain
+    // `JoinSet::spawn` inside an inheriting heavy group (w=100) must not starve
+    // 1 non-yielding child in a competing light group (w=300).
+    #[cfg(feature = "preempt-hard")]
+    for is_mt in [false, true] {
+        let rt = build_rt(is_mt, 1, hard_only_cfg(3));
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let heavy = handle.create_task_group(
+                TaskGroupConfig::new()
+                    .weight(100)
+                    .inherit_on_spawn(true),
+            );
+            let light = handle.create_task_group(
+                TaskGroupConfig::new()
+                    .weight(300)
+                    .inherit_on_spawn(true),
+            );
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let heavy_driver = heavy.spawn({
+                let stop = Arc::clone(&stop);
+                async move {
+                    let mut set = JoinSet::new();
+                    for _ in 0..5 {
+                        let stop = Arc::clone(&stop);
+                        set.spawn(async move {
+                            while !stop.load(Ordering::Relaxed) {
+                                spin_for(Duration::from_micros(200));
+                            }
+                        });
+                    }
+                    while let Some(res) = set.join_next().await {
+                        res.unwrap();
+                    }
+                }
+            });
+
+            let light_driver = light.spawn({
+                let stop = Arc::clone(&stop);
+                async move {
+                    let mut set = JoinSet::new();
+                    set.spawn(async move {
+                        while !stop.load(Ordering::Relaxed) {
+                            spin_for(Duration::from_micros(200));
+                        }
+                    });
+                    while let Some(res) = set.join_next().await {
+                        res.unwrap();
+                    }
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.store(true, Ordering::Relaxed);
+            heavy_driver.await.unwrap();
+            light_driver.await.unwrap();
+
+            let cpu_h = heavy.cpu_time().as_secs_f64();
+            let cpu_l = light.cpu_time().as_secs_f64();
+            let ratio = cpu_l / cpu_h.max(1e-9);
+            assert!(
+                ratio >= 1.6,
+                "expected inheriting light (w=300, 1 JoinSet child) to outrun heavy (w=100, 5 JoinSet children) under Hard preemption, got {:.2}x (cpu_h={:?}, cpu_l={:?}, is_mt={is_mt})",
+                ratio,
+                heavy.cpu_time(),
+                light.cpu_time(),
             );
         });
     }

@@ -74,15 +74,83 @@ pub(in crate::runtime) unsafe fn exit_task_poll(prev: (Option<Id>, FairPollTls))
 /// Returns a strong `Arc` to the currently polling task's group, if any.
 #[inline]
 pub(in crate::runtime) fn current_task_group() -> Option<crate::loom::sync::Arc<TaskGroupInner>> {
-    let ptr = CONTEXT.try_with(|ctx| ctx.fair.get().task_group).ok()??;
-    // SAFETY: `ptr` was installed from `Arc::as_ptr` of a live
-    // `TaskGroupSlot` on the currently polling task's `Header`, which
-    // outlives this call. Incrementing the strong count before `from_raw`
-    // clones ownership safely.
-    unsafe {
-        crate::loom::sync::Arc::increment_strong_count(ptr);
-        Some(crate::loom::sync::Arc::from_raw(ptr))
-    }
+    CONTEXT
+        .try_with(|ctx| {
+            let ptr = ctx.fair.get().task_group?;
+            // SAFETY: `ptr` was installed from `Arc::as_ptr` of a live
+            // `TaskGroupSlot` on the currently polling task's `Header`, which
+            // outlives this call. Incrementing the strong count before
+            // `from_raw` clones ownership safely without letting the raw TLS
+            // pointer escape `CONTEXT.try_with`.
+            unsafe {
+                crate::loom::sync::Arc::increment_strong_count(ptr);
+                Some(crate::loom::sync::Arc::from_raw(ptr))
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// Returns a strong `Arc` to the currently polling task's group when it has
+/// opted into spawn inheritance and belongs to `runtime_id`.
+///
+/// Checks `inherit_on_spawn` and `runtime_id` through the live poll pointer
+/// before incrementing the `Arc` refcount so ungrouped, non-inheriting, and
+/// cross-runtime spawns perform zero atomic operations.
+#[inline]
+pub(in crate::runtime) fn inherited_task_group(
+    runtime_id: crate::runtime::Id,
+) -> Option<crate::loom::sync::Arc<TaskGroupInner>> {
+    CONTEXT
+        .try_with(|ctx| {
+            let ptr = ctx.fair.get().task_group?;
+            // SAFETY: `ptr` was installed from `Arc::as_ptr` of a live
+            // `TaskGroupSlot` on the currently polling task's `Header`, which
+            // outlives this call. Reading through `&*ptr` and cloning the `Arc`
+            // inside `CONTEXT.try_with` keeps the raw TLS pointer scoped inside
+            // the TLS access.
+            unsafe {
+                let group = &*ptr;
+                if !group.queue().inherit_on_spawn() || group.queue().runtime_id() != runtime_id {
+                    return None;
+                }
+                crate::loom::sync::Arc::increment_strong_count(ptr);
+                Some(crate::loom::sync::Arc::from_raw(ptr))
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// Runs `f` with the current task-group TLS slot cleared, restoring only
+/// `task_group` on return or unwind so per-poll flags (`hard_suspended`,
+/// `unconstrained_pending`) recorded during `f` are preserved.
+///
+/// Uses [`crate::loom::preempt::tls::run_scoped`] so the TLS swap itself is
+/// atomic with respect to same-thread hard preemption while `f` remains fully
+/// preemptible under `-Zpreempt-mode=hybrid`.
+#[inline]
+pub(in crate::runtime) fn without_task_group<R>(f: impl FnOnce() -> R) -> R {
+    crate::loom::preempt::tls::run_scoped(
+        || {
+            CONTEXT
+                .try_with(|ctx| {
+                    let mut fair = ctx.fair.get();
+                    let prev = fair.task_group.take();
+                    ctx.fair.set(fair);
+                    prev
+                })
+                .unwrap_or(None)
+        },
+        |prev| {
+            let _ = CONTEXT.try_with(|ctx| {
+                let mut fair = ctx.fair.get();
+                fair.task_group = prev;
+                ctx.fair.set(fair);
+            });
+        },
+        f,
+    )
 }
 
 #[inline]

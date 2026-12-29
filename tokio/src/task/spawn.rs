@@ -184,8 +184,41 @@ cfg_rt! {
         }
     }
 
+    #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+    #[track_caller]
+    pub(super) fn spawn_ungrouped<F>(future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let fut_size = size_of::<F>();
+        if AutoBox::<F>::SHOULD_BOX {
+            spawn_with(Box::pin(future), SpawnMeta::new_unnamed(fut_size), false)
+        } else {
+            spawn_with(future, SpawnMeta::new_unnamed(fut_size), false)
+        }
+    }
+
     #[track_caller]
     pub(super) fn spawn_inner<T>(future: T, meta: SpawnMeta<'_>) -> JoinHandle<T::Output>
+    where
+        T: Future + Send + 'static,
+        T::Output: Send + 'static,
+    {
+        spawn_with(
+            future,
+            meta,
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            true,
+        )
+    }
+
+    #[track_caller]
+    fn spawn_with<T>(
+        future: T,
+        meta: SpawnMeta<'_>,
+        #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))] inherit_group: bool,
+    ) -> JoinHandle<T::Output>
     where
         T: Future + Send + 'static,
         T::Output: Send + 'static,
@@ -208,7 +241,13 @@ cfg_rt! {
         let id = task::Id::next();
         let task = crate::util::trace::task(future, "task", meta, id.as_u64());
 
-        match context::with_current(|handle| handle.spawn(task, id, meta.spawned_at)) {
+        match context::with_current(|handle| {
+            #[cfg(all(tokio_unstable, feature = "preempt-fair", not(loom)))]
+            if !inherit_group {
+                return handle.spawn_ungrouped(task, id, meta.spawned_at);
+            }
+            handle.spawn(task, id, meta.spawned_at)
+        }) {
             Ok(join_handle) => join_handle,
             Err(e) => panic!("{}", e),
         }
