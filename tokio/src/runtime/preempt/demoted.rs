@@ -83,7 +83,7 @@ cfg_preempt_fair! {
 
         #[inline]
         pub(super) fn register_worker(&self, clock_mode: ClockMode) -> FairWorker<'_, GroupQueue> {
-            self.scheduler.register_worker().with_clock_mode(clock_mode)
+            self.scheduler.register_worker().with_clock(clock_mode)
         }
     }
 

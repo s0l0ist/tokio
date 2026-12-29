@@ -264,6 +264,13 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
         }
     }
 
+    fn poll_driver_yield(&mut self, mut core: Box<Core>) -> Box<Core> {
+        core = self.state.cx.park_yield(core);
+        self.on_driver_yield(&core);
+        core.maintenance(self.worker());
+        core
+    }
+
     fn finish_poll(
         &mut self,
         step: PollStep<coop::Budget>,
@@ -514,9 +521,7 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
             let just_polled_driver = if due || preempt_requested {
                 super::super::super::counters::inc_num_maintenance();
                 core.stats.end_processing_scheduled_tasks();
-                core = self.state.cx.park_yield(core);
-                self.on_driver_yield(&core);
-                core.maintenance(self.worker());
+                core = self.poll_driver_yield(core);
                 core.stats.start_processing_scheduled_tasks();
                 true
             } else {
@@ -528,7 +533,25 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
                 continue;
             }
 
-            let has_local_or_inject = core.has_tasks() || !self.worker().inject().is_empty();
+            let mut has_local_or_inject = self.state.has_ready_work(&core);
+            if !has_local_or_inject
+                && self.sched.has_suspended()
+                && self.sched.allows_ready()
+                && !just_polled_driver
+            {
+                // `WorkerSched::next_action` skips `Action::StealRemote` while
+                // thread-pinned suspended stacks are queued, so poll the I/O,
+                // timer, and deferred-task driver before falling back to
+                // `Action::Resume` during an open ready window.
+                core.stats.end_processing_scheduled_tasks();
+                core = self.poll_driver_yield(core);
+                core.stats.start_processing_scheduled_tasks();
+                if core.is_shutdown || core.is_traced {
+                    self.sched.on_idle();
+                    continue;
+                }
+                has_local_or_inject = self.state.has_ready_work(&core);
+            }
             let prev_suspended = self.sched.suspended_len();
             let view = WorkView::shared(has_local_or_inject, !has_local_or_inject);
 
@@ -591,9 +614,7 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
                             }
                         }
                         if !just_polled_driver {
-                            c = self.state.cx.park_yield(c);
-                            self.on_driver_yield(&c);
-                            c.maintenance(self.worker());
+                            c = self.poll_driver_yield(c);
                         }
                         c.stats.start_processing_scheduled_tasks();
                         if c.is_shutdown || c.is_traced {

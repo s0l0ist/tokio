@@ -2728,3 +2728,228 @@ fn hard_multi_worker_suspended_balance_and_interactive_progress() {
         short_before_heavy_done.load(Ordering::Relaxed)
     );
 }
+
+#[test]
+fn hard_current_thread_woken_root_not_starved_after_resume_completion() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct SelfWakingSpin {
+        stop: Arc<AtomicBool>,
+        polls: Arc<AtomicUsize>,
+        slice: Duration,
+    }
+
+    impl Future for SelfWakingSpin {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.stop.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            // Spin ~1.5x quantum so each ready poll hard-suspends once
+            // (`ReadyHardSuspended`) and finishes cleanly on its first resume
+            // without setting `poll_driver = true`.
+            spin_for(self.slice);
+            self.polls.fetch_add(1, Ordering::AcqRel);
+            if self.stop.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .preemption(
+            PreemptionConfig::hard(Duration::from_millis(2))
+                .tick_interval(Duration::from_millis(1))
+                .retry_interval(Duration::from_millis(1)),
+        )
+        .build()
+        .unwrap();
+
+    let metrics = rt.metrics();
+    let stop = Arc::new(AtomicBool::new(false));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (urgent_tx, mut urgent_rx) = mpsc::unbounded_channel::<usize>();
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<usize>();
+
+    let stop_bg = Arc::clone(&stop);
+    let polls_bg = Arc::clone(&polls);
+    let metrics_bg = metrics.clone();
+    let driver = std::thread::spawn(move || {
+        let wait_start = Instant::now();
+        while polls_bg.load(Ordering::Acquire) < 2 && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let mut max_polls_per_probe = 0usize;
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(3));
+            let before = polls_bg.load(Ordering::Acquire);
+            if urgent_tx.send(before).is_err() {
+                break;
+            }
+            let delta = ack_rx.recv().unwrap();
+            max_polls_per_probe = max_polls_per_probe.max(delta);
+        }
+        stop_bg.store(true, Ordering::Release);
+        (max_polls_per_probe, metrics_bg)
+    });
+
+    rt.block_on(async {
+        let bg = tokio::spawn(SelfWakingSpin {
+            stop: Arc::clone(&stop),
+            polls: Arc::clone(&polls),
+            slice: Duration::from_millis(3),
+        });
+
+        while let Some(before) = urgent_rx.recv().await {
+            let after = polls.load(Ordering::Acquire);
+            let _ = ack_tx.send(after.saturating_sub(before));
+        }
+        bg.await.unwrap();
+    });
+
+    let (max_polls_per_probe, _) = driver.join().unwrap();
+    #[cfg(target_has_atomic = "64")]
+    assert!(
+        metrics.worker_hard_preempt_count(0) > 0,
+        "expected hard preemptions on self-waking spinner"
+    );
+    // Before fixing `block_on.rs`, a woken root could be starved for up to
+    // `event_interval` (61) full spawned-task polls after a clean resume.
+    assert!(
+        max_polls_per_probe <= 8,
+        "woken block_on root was starved for {max_polls_per_probe} spawned polls"
+    );
+}
+
+#[test]
+fn hard_multi_thread_polls_io_driver_during_ready_window_with_suspended_hog() {
+    const WORKERS: usize = 2;
+    const CONNS: usize = 2;
+    const RPCS_PER_CONN: usize = 40;
+
+    let rt = Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .preemption(
+            PreemptionConfig::hard(Duration::from_millis(4))
+                .tick_interval(Duration::from_millis(1))
+                .retry_interval(Duration::from_millis(1)),
+        )
+        .build()
+        .unwrap();
+
+    let metrics = rt.metrics();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let (total_rpcs, hard_during) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut clients = Vec::with_capacity(CONNS);
+        let mut servers = Vec::with_capacity(CONNS);
+        for _ in 0..CONNS {
+            let connect = TcpStream::connect(addr);
+            let accept = listener.accept();
+            let (client, server) = tokio::join!(connect, accept);
+            let client = client.unwrap();
+            let (mut server, _) = server.unwrap();
+            let _ = client.set_nodelay(true);
+            let _ = server.set_nodelay(true);
+            clients.push(client);
+            servers.push(tokio::spawn(async move {
+                let mut buf = [0u8; 32];
+                while server.read_exact(&mut buf).await.is_ok() {
+                    if server.write_all(&buf).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        let mut hogs = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let stop = Arc::clone(&stop);
+            hogs.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    spin_for(Duration::from_millis(20));
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        // Wait until hard preemption is actively suspending the hogs.
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(2) {
+            #[cfg(target_has_atomic = "64")]
+            {
+                let h: u64 = (0..WORKERS)
+                    .map(|w| metrics.worker_hard_preempt_count(w))
+                    .sum();
+                if h >= 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        #[cfg(target_has_atomic = "64")]
+        let hard_before: u64 = (0..WORKERS)
+            .map(|w| metrics.worker_hard_preempt_count(w))
+            .sum();
+        #[cfg(not(target_has_atomic = "64"))]
+        let hard_before: u64 = 0;
+
+        let mut client_tasks = Vec::with_capacity(CONNS);
+        for mut client in clients {
+            client_tasks.push(tokio::spawn(async move {
+                let payload = [0xABu8; 32];
+                let mut buf = [0u8; 32];
+                for _ in 0..RPCS_PER_CONN {
+                    client.write_all(&payload).await.unwrap();
+                    client.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(buf, payload);
+                }
+                RPCS_PER_CONN
+            }));
+        }
+
+        let mut total_rpcs = 0usize;
+        for h in client_tasks {
+            total_rpcs += h.await.unwrap();
+        }
+
+        #[cfg(target_has_atomic = "64")]
+        let hard_after: u64 = (0..WORKERS)
+            .map(|w| metrics.worker_hard_preempt_count(w))
+            .sum();
+        #[cfg(not(target_has_atomic = "64"))]
+        let hard_after: u64 = 0;
+
+        stop.store(true, Ordering::Relaxed);
+        for h in hogs {
+            h.await.unwrap();
+        }
+        for s in servers {
+            let _ = s.await;
+        }
+        (total_rpcs, hard_after.saturating_sub(hard_before))
+    });
+
+    assert_eq!(total_rpcs, CONNS * RPCS_PER_CONN);
+    // Without polling the I/O driver before `Action::Resume` during a ready
+    // window, each loopback half-RTT stalls for a full hog resume, driving
+    // `hard_during` to ~1-2x `total_rpcs` (~80-160). With the fix, a single
+    // 4 ms ready window completes many RPCs per hard preemption.
+    assert!(
+        hard_during < (total_rpcs as u64) / 2,
+        "expected multiple TCP RPCs per hard preemption during ready windows, got {total_rpcs} RPCs across {hard_during} hard preempts"
+    );
+}

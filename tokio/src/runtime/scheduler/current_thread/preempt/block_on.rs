@@ -348,6 +348,12 @@ where
     }
 
     #[inline]
+    fn should_return_to_outer_after_preempted(&self, core: &Core) -> bool {
+        self.state.poll_driver
+            || (self.can_poll_root(core) && self.handle().shared.woken.load(Acquire))
+    }
+
+    #[inline]
     fn has_local_work(&self, core: &Core) -> bool {
         !core.tasks.is_empty()
             || !self.state.context.defer.is_empty()
@@ -583,6 +589,9 @@ where
                     if let Some(v) = maybe_out {
                         break 'outer Some(v);
                     }
+                    if self.should_return_to_outer_after_preempted(&core) {
+                        continue 'outer;
+                    }
                     continue;
                 }
 
@@ -613,6 +622,9 @@ where
                             core = c;
                             if let Some(v) = maybe_out {
                                 break 'outer Some(v);
+                            }
+                            if self.should_return_to_outer_after_preempted(&core) {
+                                continue 'outer;
                             }
                             continue;
                         }
