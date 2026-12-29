@@ -22,8 +22,8 @@ use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::runtime::preempt::PreemptSignal;
 use tokio::runtime::preempt::{
-    defer, slot, ClockMode, DemotionBudget, Monitor, PcFilter, PreemptAction, Schedule,
-    SlotRegistry, StackConfig, StackSize, WorkerSnapshot,
+    defer, slot, ClockMode, Monitor, PacerConfig, PcFilter, PreemptAction, Schedule, SlotRegistry,
+    StackConfig, StackSize, WorkerSnapshot,
 };
 use tokio::runtime::{Builder, Handle, LocalOptions, PreemptionConfig};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -41,8 +41,8 @@ fn spin_for(dur: Duration) {
 }
 
 fn with_tight_demotion(cfg: PreemptionConfig) -> PreemptionConfig {
-    cfg.demotion_budget(
-        DemotionBudget::for_slice(Duration::from_millis(1))
+    cfg.pacer_config(
+        PacerConfig::for_slice(Duration::from_millis(1))
             .with_min_budget(Duration::ZERO)
             .with_max_budget(Duration::ZERO),
     )
@@ -1396,8 +1396,8 @@ fn hard_current_thread_root_suspended_fairness_at_aligned_event_interval() {
         let rt = Builder::new_current_thread()
             .event_interval(66)
             .preemption(
-                hard_cfg(2, 6).demotion_budget(
-                    DemotionBudget::for_slice(Duration::from_millis(2))
+                hard_cfg(2, 6).pacer_config(
+                    PacerConfig::for_slice(Duration::from_millis(2))
                         .with_min_budget(Duration::from_millis(2))
                         .with_max_budget(Duration::from_millis(2)),
                 ),
@@ -2611,4 +2611,120 @@ fn hard_unmodified_std_sync_stress_no_deadlock() {
     assert_eq!(*mutex.lock().unwrap(), 40);
     assert_eq!(*rw.read().unwrap(), 20);
     assert_eq!(*once.get().unwrap(), 42);
+}
+
+#[test]
+fn hard_multi_worker_suspended_balance_and_interactive_progress() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    const WORKERS: usize = 4;
+    const HEAVY_TASKS: usize = 16;
+    const SHORT_TASKS: usize = 24;
+
+    let rt = Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_time()
+        .preemption(
+            PreemptionConfig::hard(Duration::from_millis(3))
+                .tick_interval(Duration::from_millis(1)),
+        )
+        .build()
+        .unwrap();
+
+    let metrics = rt.metrics();
+    let heavy_workers = Arc::new(Mutex::new(HashSet::new()));
+    let heavy_started = Arc::new(AtomicUsize::new(0));
+    let heavy_done = Arc::new(AtomicUsize::new(0));
+    let short_before_heavy_done = Arc::new(AtomicUsize::new(0));
+    let sampler_stop = Arc::new(AtomicBool::new(false));
+
+    let sampler_metrics = metrics.clone();
+    let sampler_stop_bg = Arc::clone(&sampler_stop);
+    let sampler = std::thread::spawn(move || {
+        let mut peaks = [0_usize; WORKERS];
+        while !sampler_stop_bg.load(Ordering::Acquire) {
+            for (w, peak) in peaks.iter_mut().enumerate() {
+                *peak = (*peak).max(sampler_metrics.worker_suspended_queue_depth(w));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        peaks
+    });
+
+    rt.block_on(async {
+        let mut heavy_handles = Vec::with_capacity(HEAVY_TASKS);
+        for _ in 0..HEAVY_TASKS {
+            let heavy_workers = Arc::clone(&heavy_workers);
+            let heavy_started = Arc::clone(&heavy_started);
+            let heavy_done = Arc::clone(&heavy_done);
+            heavy_handles.push(tokio::spawn(async move {
+                heavy_workers
+                    .lock()
+                    .unwrap()
+                    .insert(std::thread::current().id());
+                heavy_started.fetch_add(1, Ordering::AcqRel);
+                spin_for(Duration::from_millis(25));
+                heavy_done.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+
+        // Wait until all workers are engaged with heavy work, then inject a
+        // burst of short interactive tasks.
+        let wait_start = Instant::now();
+        while heavy_started.load(Ordering::Acquire) < WORKERS
+            && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let mut short_handles = Vec::with_capacity(SHORT_TASKS);
+        for _ in 0..SHORT_TASKS {
+            let heavy_done = Arc::clone(&heavy_done);
+            let short_before_heavy_done = Arc::clone(&short_before_heavy_done);
+            short_handles.push(tokio::spawn(async move {
+                if heavy_done.load(Ordering::Acquire) < HEAVY_TASKS {
+                    short_before_heavy_done.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for h in short_handles {
+            h.await.unwrap();
+        }
+        for h in heavy_handles {
+            h.await.unwrap();
+        }
+    });
+
+    sampler_stop.store(true, Ordering::Release);
+    let peaks = sampler.join().unwrap();
+
+    #[cfg(target_has_atomic = "64")]
+    {
+        let total_hard: u64 = (0..WORKERS)
+            .map(|w| metrics.worker_hard_preempt_count(w))
+            .sum();
+        assert!(
+            total_hard > 0,
+            "expected real hard preemptions across multi-worker heavy wave"
+        );
+    }
+
+    let distinct_workers = heavy_workers.lock().unwrap().len();
+    assert_eq!(
+        distinct_workers, WORKERS,
+        "all {WORKERS} workers should execute heavy tasks (observed {distinct_workers}, peaks={peaks:?})"
+    );
+    let max_peak = *peaks.iter().max().unwrap();
+    assert!(
+        max_peak <= tokio::runtime::preempt::DEFAULT_SUSPENDED_CAP.get(),
+        "worker exceeded default suspended cap: peaks={peaks:?}"
+    );
+    assert!(
+        short_before_heavy_done.load(Ordering::Relaxed) >= SHORT_TASKS / 2,
+        "interactive tasks should complete while heavy tasks remain active (completed_early={})",
+        short_before_heavy_done.load(Ordering::Relaxed)
+    );
 }

@@ -4,14 +4,23 @@ use crate::loom::sync::Arc;
 use crate::runtime::preempt::{is_io_or_time_enabled, PreemptHost};
 #[cfg(all(tokio_unstable, feature = "time"))]
 use crate::runtime::TimerFlavor;
+use preempt::monitor::WorkDemand;
 
 impl PreemptHost for Arc<Handle> {
-    fn has_global_work(&self) -> bool {
-        !self.shared.inject.is_empty()
-            || self.shared.preempt.has_demoted()
-            || self.shared.inject.is_closed()
-            || self.shared.remotes.iter().any(|r| !r.steal.is_empty())
-            || (is_io_or_time_enabled(&self.driver) && !self.is_driver_parked())
+    fn global_work_demand(&self) -> WorkDemand {
+        if self.shared.inject.is_closed() {
+            return WorkDemand::ALL;
+        }
+        let mut queued = self
+            .shared
+            .inject
+            .len()
+            .saturating_add(self.shared.preempt.demoted_len());
+        for remote in &self.shared.remotes {
+            queued = queued.saturating_add(remote.steal.len());
+        }
+        let urgent = usize::from(is_io_or_time_enabled(&self.driver) && !self.is_driver_parked());
+        WorkDemand { queued, urgent }
     }
 }
 

@@ -1,18 +1,18 @@
 //! Runtime-level preemption host port ([`PreemptHost`]) and shared runtime
 //! state ([`PreemptRuntime`]).
 
-use super::demoted::{DemotedState, TokioTurnDriver};
+use super::demoted::{DemotedState, TokioWorkerSched};
 use super::{ActivityParkGuard, TokioMode};
 use crate::loom::sync::Arc;
 use crate::runtime::task::{Notified, Schedule};
 use crate::runtime::{context, driver, Config, MetricsBatch};
 use crate::task::coop;
 
-use preempt::monitor::{ClockMode, DEFAULT_TICK_INTERVAL};
+use preempt::monitor::{ClockMode, WorkDemand, DEFAULT_TICK_INTERVAL};
 use preempt::worker::{Mode, Worker};
 use preempt::Host;
-use preempt_sched::driver::{PollStep, TurnDriver};
-use preempt_sched::pacer::{DemotionBudget, DEFAULT_SUSPENDED_CAP};
+use preempt_sched::driver::{PollStep, WorkerSched};
+use preempt_sched::pacer::{PacerConfig, DEFAULT_SUSPENDED_CAP};
 
 use std::io;
 use std::num::NonZeroUsize;
@@ -64,9 +64,9 @@ pub(crate) fn is_io_or_time_enabled(driver: &driver::Handle) -> bool {
     }
 }
 
-/// Narrow scheduler port exposing global work availability for `Sysmon`.
+/// Narrow scheduler port exposing global work demand for `Sysmon`.
 pub(crate) trait PreemptHost: Schedule + Sized {
-    fn has_global_work(&self) -> bool;
+    fn global_work_demand(&self) -> WorkDemand;
 }
 
 /// Unified scheduler-level preemption core shared by `current_thread` and
@@ -75,7 +75,7 @@ pub(crate) struct PreemptRuntime<H: PreemptHost> {
     pub(super) enabled: bool,
     pub(super) host: OnceLock<Host<TokioMode>>,
     slice: Duration,
-    demotion_budget: DemotionBudget,
+    pacer_config: PacerConfig,
     suspended_cap: NonZeroUsize,
     pub(super) demoted: DemotedState<H>,
 }
@@ -83,15 +83,15 @@ pub(crate) struct PreemptRuntime<H: PreemptHost> {
 impl<H: PreemptHost> PreemptRuntime<H> {
     pub(crate) fn new(slot_capacity: usize, config: &Config) -> Self {
         let enabled = config.preemption.is_some();
-        let (slice, demotion_budget, suspended_cap) = match config.preemption {
+        let (slice, pacer_config, suspended_cap) = match config.preemption {
             Some(ref cfg) => (
                 cfg.slice(),
-                cfg.demotion_budget_effective(),
+                cfg.pacer_config_effective(),
                 cfg.suspended_cap_value(),
             ),
             None => (
                 DEFAULT_TICK_INTERVAL,
-                DemotionBudget::default(),
+                PacerConfig::default(),
                 DEFAULT_SUSPENDED_CAP,
             ),
         };
@@ -99,7 +99,7 @@ impl<H: PreemptHost> PreemptRuntime<H> {
             enabled,
             host: OnceLock::new(),
             slice,
-            demotion_budget,
+            pacer_config,
             suspended_cap,
             demoted: DemotedState::new(slot_capacity, slice),
         }
@@ -117,7 +117,8 @@ impl<H: PreemptHost> PreemptRuntime<H> {
         if let Some(ref preempt_cfg) = config.preemption {
             let weak = Arc::downgrade(handle);
             let host = preempt_cfg.build_host(worker_capacity, move || {
-                weak.upgrade().is_some_and(|h| h.has_global_work())
+                weak.upgrade()
+                    .map_or(WorkDemand::NONE, |h| h.global_work_demand())
             })?;
             let _ = self.host.set(host);
         }
@@ -153,31 +154,37 @@ impl<H: PreemptHost> PreemptRuntime<H> {
         self.host.get().and_then(Host::park_guard)
     }
 
-    fn enter_driver<'env, R: 'env, O>(
+    fn enter_sched<'env, R: 'env, O>(
         &self,
         worker: &mut Worker<'_, TokioMode>,
-        f: impl FnOnce(TokioTurnDriver<'env, '_, '_, R, H>) -> O,
+        f: impl FnOnce(TokioWorkerSched<'env, '_, '_, R, H>) -> O,
     ) -> O {
         let slice = self.slice();
         let clock_mode = self.clock_mode();
-        let budget = self.demotion_budget;
+        let pacer_config = self.pacer_config;
         let cap = self.suspended_cap;
 
         #[cfg(feature = "preempt-fair")]
-        let driver = TurnDriver::fair(worker, self.demoted.register_worker(clock_mode), slice)
-            .with_budget(budget)
+        let sched = WorkerSched::fair(worker, self.demoted.register_worker(clock_mode), slice)
+            .with_pacer_config(pacer_config)
             .with_suspended_cap(cap);
 
         #[cfg(not(feature = "preempt-fair"))]
-        let driver = TurnDriver::fifo(worker, self.demoted.queue(), slice, clock_mode)
-            .with_budget(budget)
-            .with_suspended_cap(cap);
+        let sched = WorkerSched::fifo_in_cluster(
+            worker,
+            self.demoted.queue(),
+            self.demoted.cluster(),
+            slice,
+            clock_mode,
+        )
+        .with_pacer_config(pacer_config)
+        .with_suspended_cap(cap);
 
-        f(driver)
+        f(sched)
     }
 
     /// Registers the calling OS thread on the configured [`Host`], creates its
-    /// concrete [`TokioTurnDriver`], and invokes `f`.
+    /// concrete [`TokioWorkerSched`], and invokes `f`.
     ///
     /// When `allow_soft_fallback` is `true` and OS hard-preemption worker entry
     /// fails (for example on a replacement `block_in_place` thread or nested
@@ -188,7 +195,7 @@ impl<H: PreemptHost> PreemptRuntime<H> {
         &self,
         allow_soft_fallback: bool,
         on_soft_fallback: impl FnOnce(),
-        f: impl FnOnce(TokioTurnDriver<'env, '_, '_, R, H>) -> O,
+        f: impl FnOnce(TokioWorkerSched<'env, '_, '_, R, H>) -> O,
     ) -> Option<Result<O, WorkerEnterError>> {
         let host = self.host.get()?;
         if allow_soft_fallback {
@@ -196,15 +203,15 @@ impl<H: PreemptHost> PreemptRuntime<H> {
                 if fallback_err.is_some() {
                     on_soft_fallback();
                 }
-                self.enter_driver(worker, f)
+                self.enter_sched(worker, f)
             })))
         } else {
-            Some(host.run_worker(|worker| self.enter_driver(worker, f)))
+            Some(host.run_worker(|worker| self.enter_sched(worker, f)))
         }
     }
 
     /// Registers the calling OS thread on the configured [`Host`] in
-    /// cooperative (`Soft`) execution mode, creates its [`TokioTurnDriver`],
+    /// cooperative (`Soft`) execution mode, creates its [`TokioWorkerSched`],
     /// and invokes `f`.
     ///
     /// Used when `current_thread::block_on` is entered inside an outer
@@ -213,10 +220,10 @@ impl<H: PreemptHost> PreemptRuntime<H> {
     #[cfg(feature = "preempt-hard")]
     pub(crate) fn run_soft_worker<'env, R: 'env, O>(
         &self,
-        f: impl FnOnce(TokioTurnDriver<'env, '_, '_, R, H>) -> O,
+        f: impl FnOnce(TokioWorkerSched<'env, '_, '_, R, H>) -> O,
     ) -> Option<O> {
         let host = self.host.get()?;
-        Some(host.run_worker_soft(|worker| self.enter_driver(worker, f)))
+        Some(host.run_worker_soft(|worker| self.enter_sched(worker, f)))
     }
 
     /// Demotes a `yield_now()` task when soft preemption is active on this

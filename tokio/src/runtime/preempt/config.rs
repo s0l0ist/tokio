@@ -1,9 +1,11 @@
 //! User-facing [`PreemptionConfig`] builder for configuring Tokio runtime
-//! preemption atop [`preempt::Host`] and [`preempt_sched::pacer::DemotionBudget`].
+//! preemption atop [`preempt::Host`] and [`preempt_sched::pacer::PacerConfig`].
 
 use super::{TokioMode, TOKIO_TLS};
 
-use preempt::monitor::{ClockMode, PreemptAction, Schedule, WorkerSnapshot, DEFAULT_TICK_INTERVAL};
+use preempt::monitor::{
+    ClockMode, PreemptAction, Schedule, WorkDemand, WorkerSnapshot, DEFAULT_TICK_INTERVAL,
+};
 use preempt::slot::SlotRegistry;
 use preempt::worker::AnyMode;
 #[cfg(all(feature = "preempt-hard", unix))]
@@ -11,7 +13,7 @@ use preempt::worker::PreemptSignal;
 #[cfg(feature = "preempt-hard")]
 use preempt::worker::{PcFilter, StackConfig};
 use preempt::{Host, HostError};
-use preempt_sched::pacer::{DemotionBudget, DEFAULT_SUSPENDED_CAP};
+use preempt_sched::pacer::{PacerConfig, DEFAULT_SUSPENDED_CAP};
 
 use std::fmt;
 use std::io;
@@ -68,7 +70,7 @@ pub struct PreemptionConfig {
     tick_interval: Duration,
     clock_mode: ClockMode,
     registry: Option<SlotRegistry>,
-    demotion_budget: Option<DemotionBudget>,
+    pacer_config: Option<PacerConfig>,
     suspended_cap: NonZeroUsize,
 }
 
@@ -81,7 +83,7 @@ impl PreemptionConfig {
             tick_interval,
             clock_mode: ClockMode::Wall,
             registry: None,
-            demotion_budget: None,
+            pacer_config: None,
             suspended_cap: DEFAULT_SUSPENDED_CAP,
         }
     }
@@ -215,11 +217,11 @@ impl PreemptionConfig {
         self
     }
 
-    /// Overrides the per-worker [`DemotionBudget`] pacing ready vs preempted
+    /// Overrides the per-worker [`PacerConfig`] pacing ready vs preempted
     /// turns.
     #[must_use]
-    pub const fn demotion_budget(mut self, budget: DemotionBudget) -> Self {
-        self.demotion_budget = Some(budget);
+    pub const fn pacer_config(mut self, config: PacerConfig) -> Self {
+        self.pacer_config = Some(config);
         self
     }
 
@@ -326,12 +328,12 @@ impl PreemptionConfig {
         }
     }
 
-    /// Returns the effective [`DemotionBudget`] for workers using this
+    /// Returns the effective [`PacerConfig`] for workers using this
     /// configuration.
     #[must_use]
-    pub fn demotion_budget_effective(&self) -> DemotionBudget {
-        self.demotion_budget
-            .unwrap_or_else(|| DemotionBudget::for_slice(self.slice))
+    pub fn pacer_config_effective(&self) -> PacerConfig {
+        self.pacer_config
+            .unwrap_or_else(|| PacerConfig::for_slice(self.slice))
     }
 
     /// Returns the configured per-worker cap on concurrently hard-suspended
@@ -344,7 +346,7 @@ impl PreemptionConfig {
     pub(crate) fn build_host(
         &self,
         worker_capacity: usize,
-        work_pending: impl FnMut() -> bool + Send + 'static,
+        work_demand: impl FnMut() -> WorkDemand + Send + 'static,
     ) -> io::Result<Host<TokioMode>> {
         let mode = match &self.mode {
             ModeSpec::Soft => AnyMode::soft(TOKIO_TLS),
@@ -378,7 +380,7 @@ impl PreemptionConfig {
             .tick_interval(self.tick_interval)
             .clock_mode(self.clock_mode)
             .worker_capacity(worker_capacity)
-            .work_pending(work_pending);
+            .work_demand(work_demand);
         if let Some(ref registry) = self.registry {
             builder = builder.registry(registry.clone());
         }
@@ -393,7 +395,7 @@ impl fmt::Debug for PreemptionConfig {
             .field("slice", &self.slice)
             .field("tick_interval", &self.tick_interval)
             .field("clock_mode", &self.clock_mode)
-            .field("demotion_budget", &self.demotion_budget)
+            .field("pacer_config", &self.pacer_config)
             .field("suspended_cap", &self.suspended_cap)
             .field(
                 "monitored",

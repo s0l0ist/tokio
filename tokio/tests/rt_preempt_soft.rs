@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::runtime::preempt::{
-    checkpoint, exempt, is_requested, slot, ClockMode, DemotionBudget, Monitor, PreemptAction,
+    checkpoint, exempt, is_requested, slot, ClockMode, Monitor, PacerConfig, PreemptAction,
     PreemptionConfig, Schedule, SlotRegistry, WorkerSnapshot,
 };
 use tokio::runtime::{Builder, LocalOptions};
@@ -39,8 +39,8 @@ fn soft_cfg(quantum_ms: u64) -> PreemptionConfig {
         .tick_interval(Duration::from_millis(1))
 }
 
-fn tight_demotion_budget() -> DemotionBudget {
-    DemotionBudget::for_slice(Duration::from_millis(1))
+fn tight_pacer_config() -> PacerConfig {
+    PacerConfig::for_slice(Duration::from_millis(1))
         .with_min_budget(Duration::ZERO)
         .with_max_budget(Duration::ZERO)
 }
@@ -1474,13 +1474,13 @@ fn soft_demotion_prioritizes_ready_tasks_and_respects_fairness_cap_current_threa
         );
     }
 
-    // Part 2: a tight DemotionBudget guarantees demoted spawned tasks AND
+    // Part 2: a tight PacerConfig guarantees demoted spawned tasks AND
     // a demoted `block_on` root future are never starved by continuous ready
     // wakeups.
     let rt2 = Builder::new_current_thread()
         .preemption(
             PreemptionConfig::unmonitored(Duration::from_millis(1))
-                .demotion_budget(tight_demotion_budget()),
+                .pacer_config(tight_pacer_config()),
         )
         .build()
         .unwrap();
@@ -1544,7 +1544,7 @@ fn soft_demotion_prioritizes_ready_tasks_and_respects_fairness_cap_current_threa
     let turns = ping_turns_out.load(Ordering::SeqCst);
     assert!(
         turns < 30,
-        "tight DemotionBudget should resume demoted hog & root promptly, took {turns} turns"
+        "tight PacerConfig should resume demoted hog & root promptly, took {turns} turns"
     );
 }
 
@@ -1554,7 +1554,7 @@ fn soft_demotion_fairness_cap_prevents_starvation_multi_thread() {
         .worker_threads(1)
         .preemption(
             PreemptionConfig::unmonitored(Duration::from_millis(1))
-                .demotion_budget(tight_demotion_budget()),
+                .pacer_config(tight_pacer_config()),
         )
         .build()
         .unwrap();
@@ -1611,7 +1611,7 @@ fn soft_demotion_fairness_cap_prevents_starvation_multi_thread() {
     let t = turns_out.load(Ordering::SeqCst);
     assert!(
         t < 30,
-        "tight DemotionBudget must bound ready streak before resuming demoted task, got {t}"
+        "tight PacerConfig must bound ready streak before resuming demoted task, got {t}"
     );
 }
 

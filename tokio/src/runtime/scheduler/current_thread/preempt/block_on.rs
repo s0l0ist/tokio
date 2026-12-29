@@ -1,5 +1,5 @@
 //! Isolated preemptive `block_on` loop for `current_thread` driven by
-//! [`preempt_sched::driver::TurnDriver`].
+//! [`preempt_sched::driver::WorkerSched`].
 
 use super::super::{Context, Core, Handle};
 
@@ -7,13 +7,13 @@ use crate::loom::sync::Arc;
 use crate::runtime::context;
 use crate::runtime::preempt::{
     is_io_or_time_enabled, record_poll_step_metrics, TokioDemotedTurn, TokioExternalDemotedTurn,
-    TokioReadyTurn, TokioResumeTurn, TokioTurnDriver,
+    TokioReadyTurn, TokioResumeTurn, TokioWorkerSched,
 };
 use crate::runtime::scheduler::Defer;
 use crate::runtime::task::{LocalNotified, Notified};
 use crate::util::WakerRef;
 
-use preempt_sched::driver::{PollStep, Turn};
+use preempt_sched::driver::{Action, PollDisposition, PollStep, WorkView};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -169,9 +169,11 @@ where
                 turn,
                 move || poll_root_future(fut, waker),
                 move |output, signaled| {
-                    signaled
-                        && matches!(output, PollOutput::Root(_, Pending))
-                        && handle.shared.woken.load(Acquire)
+                    PollDisposition::from_signaled(
+                        signaled
+                            && matches!(output, PollOutput::Root(_, Pending))
+                            && handle.shared.woken.load(Acquire),
+                    )
                 },
             );
             (step, fallback_err.is_some())
@@ -218,7 +220,7 @@ where
                 turn,
                 task,
                 move |task| run_spawned_task_closure(context, task, task_schedule_latency),
-                |_, _| context::is_poll_demoted(),
+                |_, _| PollDisposition::from_signaled(context::is_poll_demoted()),
             );
             (step, fallback_err.is_some())
         });
@@ -280,7 +282,7 @@ where
 
 struct PreemptBlockOn<'ctx, 'w, 'fut, 'pw, 'slot, F: Future> {
     state: BlockOnState<'ctx, 'w, 'fut, F>,
-    driver: TokioTurnDriver<'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
+    sched: TokioWorkerSched<'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
 }
 
 impl<'ctx, 'w, 'fut, 'pw, 'slot, F: Future> PreemptBlockOn<'ctx, 'w, 'fut, 'pw, 'slot, F>
@@ -290,7 +292,7 @@ where
 {
     fn new(
         context: &'ctx Context,
-        driver: TokioTurnDriver<'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
+        sched: TokioWorkerSched<'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
         future: Pin<&'fut mut F>,
         waker: &'w WakerRef<'ctx>,
     ) -> Self {
@@ -302,20 +304,20 @@ where
                 prefer_spawned: false,
                 poll_driver: false,
             },
-            driver,
+            sched,
         }
     }
 
     fn drive(
         context: &'ctx Context,
-        driver: TokioTurnDriver<'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
+        sched: TokioWorkerSched<'w, 'pw, 'slot, PollOutput<'fut, F>, Arc<Handle>>,
         future: Pin<&'fut mut F>,
         waker: &'w WakerRef<'ctx>,
     ) -> (Box<Core>, Option<F::Output>) {
         #[cfg(feature = "preempt-hard")]
         let _reset_metric = ResetSuspendedMetric(&context.handle);
         let core = context.core.borrow_mut().take().expect("core missing");
-        Self::new(context, driver, future, waker).run(core)
+        Self::new(context, sched, future, waker).run(core)
     }
 
     #[inline]
@@ -325,17 +327,17 @@ where
 
     #[inline]
     fn has_driver_preempted(&self) -> bool {
-        self.driver.has_suspended() || self.handle().shared.preempt.has_demoted()
+        self.sched.has_suspended() || self.handle().shared.preempt.has_demoted()
     }
 
     #[inline]
     fn has_preempted(&self) -> bool {
-        self.has_driver_preempted() || self.driver.has_external_demoted()
+        self.has_driver_preempted() || self.state.root.is_demoted()
     }
 
     #[inline]
     fn can_poll_ready(&self) -> bool {
-        self.driver.can_poll_ready()
+        self.sched.allows_ready()
     }
 
     #[inline]
@@ -346,24 +348,22 @@ where
     }
 
     #[inline]
-    fn sync_local_work(&self, core: &Core) {
-        self.driver.slot().set_local_work(
-            !core.tasks.is_empty()
-                || !self.state.context.defer.is_empty()
-                || self.state.root.is_demoted(),
-        );
+    fn has_local_work(&self, core: &Core) -> bool {
+        !core.tasks.is_empty()
+            || !self.state.context.defer.is_empty()
+            || self.state.root.is_demoted()
     }
 
     #[inline]
     fn sync_suspended_metric(&self) {
-        self.state.set_suspended_metric(self.driver.suspended_len());
+        self.state.set_suspended_metric(self.sched.suspended_len());
     }
 
     fn yield_to_driver(&mut self, mut core: Box<Core>) -> Box<Core> {
         core.metrics.end_processing_scheduled_tasks();
         core = self.state.context.park_yield(core, self.handle());
         if is_io_or_time_enabled(&self.handle().driver) {
-            self.driver.on_untracked_gap();
+            self.sched.on_untracked_gap();
         }
         core.metrics.start_processing_scheduled_tasks();
         core
@@ -375,8 +375,6 @@ where
         step: TurnStep<'fut, F>,
     ) -> (Box<Core>, Option<F::Output>) {
         let Some((step, fallback)) = step else {
-            self.driver
-                .set_external_demoted(self.state.root.is_demoted());
             return (core, None);
         };
 
@@ -419,37 +417,43 @@ where
             }
         };
 
-        self.driver
-            .set_external_demoted(self.state.root.is_demoted());
         (core, out)
     }
 
     fn poll_ready_root(&mut self, core: Box<Core>) -> (Box<Core>, Option<F::Output>) {
-        self.sync_local_work(&core);
         let has_preempted = self.has_preempted();
-        let prev_suspended = self.driver.suspended_len();
+        let prev_suspended = self.sched.suspended_len();
+        let has_local = self.has_local_work(&core);
+        let view = WorkView::thread_local(true).with_external_demoted(self.state.root.is_demoted());
 
-        let (core, step) = match self.driver.next_turn(true) {
-            Turn::Ready(turn) => {
+        let (core, step) = match self.sched.next_action(view) {
+            Action::PollThreadLocal(gate) | Action::PollSharedLocal(gate) => {
+                preempt::slot::set_local_work(has_local);
                 self.state.prefer_spawned = has_preempted;
                 let fut = self.state.root.take_for_poll();
-                self.state.poll_root_turn(core, fut, turn)
+                self.state.poll_root_turn(core, fut, gate.into_turn())
             }
-            Turn::Resume(turn) => {
+            Action::Resume { turn, .. } => {
+                preempt::slot::set_local_work(has_local);
                 // Re-arm `woken` so the root future is polled once the
                 // preempted turn finishes.
                 self.state.handle().shared.woken.store(true, Release);
                 self.state
                     .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1))
             }
-            Turn::Demoted(turn) => {
+            Action::PollDemoted(turn) => {
+                preempt::slot::set_local_work(has_local);
                 self.state.handle().shared.woken.store(true, Release);
                 self.state.poll_demoted_turn(core, turn)
             }
-            Turn::ExternalDemoted(_) => {
+            Action::PollExternalDemoted(_) => {
                 unreachable!("ready root cannot be externally demoted")
             }
-            Turn::Idle => (core, None),
+            other => {
+                drop(other);
+                self.state.handle().shared.woken.store(true, Release);
+                (core, None)
+            }
         };
 
         self.finish_turn(core, step)
@@ -460,28 +464,40 @@ where
         task: Notified<Arc<Handle>>,
         mut core: Box<Core>,
     ) -> (Box<Core>, Option<F::Output>) {
-        self.sync_local_work(&core);
-        let prev_suspended = self.driver.suspended_len();
+        let prev_suspended = self.sched.suspended_len();
+        let has_local = self.has_local_work(&core);
+        let view =
+            WorkView::shared(true, false).with_external_demoted(self.state.root.is_demoted());
 
-        let (core, step) = match self.driver.next_turn(true) {
-            Turn::Ready(turn) => {
-                self.state.prefer_spawned = false;
-                self.state.poll_task_turn(core, task, turn)
+        let (core, step) = match self.sched.next_action(view) {
+            Action::PollSharedLocal(gate) | Action::PollThreadLocal(gate) => {
+                preempt::slot::set_local_work(has_local);
+                match self.state.handle().shared.preempt.admit_ready(gate, task) {
+                    Ok((task, turn)) => {
+                        self.state.prefer_spawned = false;
+                        self.state.poll_task_turn(core, task, turn)
+                    }
+                    Err(()) => (core, None),
+                }
             }
-            Turn::Resume(turn) => {
+            Action::Resume { turn, .. } => {
                 core.tasks.push_front(task);
+                preempt::slot::set_local_work(true);
                 self.state
                     .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1))
             }
-            Turn::Demoted(turn) => {
+            Action::PollDemoted(turn) => {
                 core.tasks.push_front(task);
+                preempt::slot::set_local_work(true);
                 self.state.poll_demoted_turn(core, turn)
             }
-            Turn::ExternalDemoted(turn) => {
+            Action::PollExternalDemoted(turn) => {
                 core.tasks.push_front(task);
+                preempt::slot::set_local_work(true);
                 self.state.poll_external_demoted_turn(core, turn)
             }
-            Turn::Idle => {
+            other => {
+                drop(other);
                 core.tasks.push_front(task);
                 (core, None)
             }
@@ -491,17 +507,28 @@ where
     }
 
     fn run_next_preempted(&mut self, core: Box<Core>) -> (Box<Core>, Option<F::Output>) {
-        self.sync_local_work(&core);
-        let prev_suspended = self.driver.suspended_len();
+        let prev_suspended = self.sched.suspended_len();
+        let has_local = self.has_local_work(&core);
+        let view = WorkView::IDLE.with_external_demoted(self.state.root.is_demoted());
 
-        let (core, step) = match self.driver.next_turn(false) {
-            Turn::Resume(turn) => {
+        let (core, step) = match self.sched.next_action(view) {
+            Action::Resume { turn, .. } => {
+                preempt::slot::set_local_work(has_local);
                 self.state
                     .poll_resume_turn(core, turn, prev_suspended.saturating_sub(1))
             }
-            Turn::Demoted(turn) => self.state.poll_demoted_turn(core, turn),
-            Turn::ExternalDemoted(turn) => self.state.poll_external_demoted_turn(core, turn),
-            Turn::Ready(_) | Turn::Idle => (core, None),
+            Action::PollDemoted(turn) => {
+                preempt::slot::set_local_work(has_local);
+                self.state.poll_demoted_turn(core, turn)
+            }
+            Action::PollExternalDemoted(turn) => {
+                preempt::slot::set_local_work(has_local);
+                self.state.poll_external_demoted_turn(core, turn)
+            }
+            other => {
+                drop(other);
+                (core, None)
+            }
         };
 
         self.finish_turn(core, step)
@@ -590,17 +617,25 @@ where
                             continue;
                         }
 
-                        self.driver.on_idle();
-                        self.driver
-                            .slot()
-                            .set_local_work(!self.state.context.defer.is_empty());
-
                         core.metrics.end_processing_scheduled_tasks();
 
                         core = if self.state.context.has_pending_work(&core) {
+                            self.sched.on_idle();
+                            self.sched
+                                .slot()
+                                .set_local_work(!self.state.context.defer.is_empty());
                             self.state.context.park_yield(core, handle)
                         } else {
-                            self.state.context.park(core, handle)
+                            match self.sched.next_action(WorkView::IDLE) {
+                                Action::Park(park_guard) => {
+                                    let context = self.state.context;
+                                    park_guard.park_local(move || context.park(core, handle))
+                                }
+                                other => {
+                                    drop(other);
+                                    core
+                                }
+                            }
                         };
 
                         core.metrics.start_processing_scheduled_tasks();
@@ -624,11 +659,11 @@ where
         // Drain all remaining hard-suspended tasks with `core` installed in
         // `self.state.context.core` so tasks observe a valid scheduler context
         // and any spawned-task panic updates `core.unhandled_panic`.
-        self.driver.on_idle();
-        let driver = self.driver;
+        self.sched.on_idle();
+        let sched = self.sched;
         let context = self.state.context;
         let (mut core, ()) = context.enter(core, || {
-            drop(driver);
+            drop(sched);
             context.defer.wake();
         });
         self.state.set_suspended_metric(0);
@@ -671,7 +706,7 @@ impl Context {
                 .handle
                 .shared
                 .preempt
-                .run_soft_worker(|driver| PreemptBlockOn::drive(self, driver, future, waker))
+                .run_soft_worker(|sched| PreemptBlockOn::drive(self, sched, future, waker))
                 .expect("preemption enabled checked by caller");
         }
 
@@ -684,7 +719,7 @@ impl Context {
                     .worker_metrics
                     .inc_hard_preempt_fallback_count();
             },
-            |driver| PreemptBlockOn::drive(self, driver, future, waker),
+            |sched| PreemptBlockOn::drive(self, sched, future, waker),
         ) {
             Some(Ok(res)) => res,
             Some(Err(_)) => unreachable!("soft fallback enabled for current_thread::block_on"),

@@ -1,5 +1,5 @@
 //! Isolated preemptive worker loop for `multi_thread` driven by
-//! [`preempt_sched::driver::TurnDriver`].
+//! [`preempt_sched::driver::WorkerSched`].
 
 use super::super::super::park::HadDriver;
 use super::super::{Context, Core, Handle, Notified, Worker, MAX_LIFO_POLLS_PER_TICK};
@@ -9,13 +9,13 @@ use super::startup::StartupToken;
 use crate::loom::sync::Arc;
 use crate::runtime::context;
 use crate::runtime::preempt::{
-    is_io_or_time_enabled, record_poll_step_metrics, TokioDemotedTurn, TokioReadyTurn,
-    TokioResumeTurn, TokioTurnDriver,
+    is_io_or_time_enabled, record_poll_step_metrics, TokioDemotedTurn, TokioReadyGate,
+    TokioReadyTurn, TokioResumeTurn, TokioWorkerSched,
 };
 use crate::runtime::task;
 use crate::task::coop;
 
-use preempt_sched::driver::{PollStep, Turn};
+use preempt_sched::driver::{Action, PollDisposition, PollStep, WorkView};
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -29,6 +29,13 @@ enum TurnOutcome {
     Polled(PollStep<coop::Budget>, bool),
     Resumed(PollStep<coop::Budget>),
     Idle(Box<Core>),
+}
+
+enum LoopStep {
+    Turn(TurnOutcome),
+    StealMiss(Box<Core>),
+    ParkYield(Box<Core>),
+    Parked(Box<Core>),
 }
 
 fn prepare_poll_frame(
@@ -141,7 +148,7 @@ impl<'cx> RunnerState<'cx> {
             turn,
             task,
             move |task| run_task_closure(cx, task, budget, task_schedule_latency),
-            |_, _| context::is_poll_demoted(),
+            |_, _| PollDisposition::from_signaled(context::is_poll_demoted()),
         );
         (step, fallback_err.is_some())
     }
@@ -151,6 +158,7 @@ impl<'cx> RunnerState<'cx> {
         mut core: Box<Core>,
         turn: TokioResumeTurn<'_, 'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
         remaining_suspended: usize,
+        wake_sibling: bool,
     ) -> PollStep<coop::Budget> {
         if let Some(lifo_task) = core.lifo_slot.take() {
             core.run_queue
@@ -159,8 +167,9 @@ impl<'cx> RunnerState<'cx> {
         preempt::slot::set_local_work(core.has_tasks() || !self.cx.defer.is_empty());
         self.set_suspended_metrics(remaining_suspended);
 
-        let has_extra_work =
-            self.has_ready_work(&core) || self.handle().shared.preempt.has_demoted();
+        let has_extra_work = wake_sibling
+            || self.has_ready_work(&core)
+            || self.handle().shared.preempt.has_demoted();
         let _ = prepare_poll_frame(self.cx, core, None, has_extra_work);
 
         let _scope = context::DemotionScope::enter();
@@ -201,24 +210,24 @@ impl<'cx> RunnerState<'cx> {
 
 struct PreemptRunner<'cx, 'w, 'slot> {
     state: RunnerState<'cx>,
-    driver: TokioTurnDriver<'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
+    sched: TokioWorkerSched<'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
 }
 
 impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
     fn new(
         cx: &'cx Context,
-        driver: TokioTurnDriver<'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
+        sched: TokioWorkerSched<'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
     ) -> Self {
         #[cfg(feature = "preempt-fair")]
         cx.preempt
-            .set_fair_worker_index(cx.worker.handle.shared.preempt.fair_worker_index(&driver));
+            .set_fair_worker_index(cx.worker.handle.shared.preempt.fair_worker_index(&sched));
         Self {
             state: RunnerState {
                 cx,
                 budget: coop::Budget::preempt_initial(),
                 poll_driver: false,
             },
-            driver,
+            sched,
         }
     }
 
@@ -234,36 +243,24 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
 
     #[inline]
     fn has_preempted(&self) -> bool {
-        self.driver.has_suspended() || self.handle().shared.preempt.has_demoted()
-    }
-
-    #[inline]
-    fn should_handoff_to_suspended(&self, core: &Core) -> bool {
-        self.driver.has_suspended()
-            && self.state.has_ready_work(core)
-            && self
-                .handle()
-                .shared
-                .idle
-                .has_available_sibling(core.is_searching)
+        self.sched.has_suspended() || self.handle().shared.preempt.has_demoted()
     }
 
     #[inline]
     fn sync_local_work(&self, core: &Core) {
-        self.driver
+        self.sched
             .slot()
             .set_local_work(core.has_tasks() || !self.state.cx.defer.is_empty());
     }
 
     #[inline]
     fn sync_suspended_metrics(&self) {
-        self.state
-            .set_suspended_metrics(self.driver.suspended_len());
+        self.state.set_suspended_metrics(self.sched.suspended_len());
     }
 
     fn on_driver_yield(&mut self, core: &Core) {
         if core.had_driver == HadDriver::Yes && is_io_or_time_enabled(&self.handle().driver) {
-            self.driver.on_untracked_gap();
+            self.sched.on_untracked_gap();
         }
     }
 
@@ -273,12 +270,12 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
     ) -> Option<(Box<Core>, Option<CompletedPoll>)> {
         self.sync_suspended_metrics();
         let Some(mut core) = self.state.cx.core.borrow_mut().take() else {
-            self.driver.on_idle();
+            self.sched.on_idle();
             return None;
         };
         if self.state.cx.preempt.take_reclaimed_handoff() {
             self.sync_local_work(&core);
-            self.driver.reclaim_handoff();
+            self.sched.resync_after_handoff();
             self.sync_suspended_metrics();
         }
         if step.signaled() || step.is_suspended() {
@@ -323,8 +320,8 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
         self.state.budget = completed.budget;
         let allow_lifo = !completed.soft_signaled
             && self.state.budget.preempt_has_remaining()
-            && self.driver.can_poll_ready()
-            && !self.driver.slot().is_requested();
+            && self.sched.allows_ready()
+            && !self.sched.slot().is_requested();
         ControlFlow::Continue((core, Some(allow_lifo)))
     }
 
@@ -376,25 +373,37 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
                 return ControlFlow::Continue(core);
             }
 
-            let (step, fallback) = match self.driver.next_turn(true) {
-                Turn::Ready(turn) => {
-                    lifo_polls += 1;
-                    if lifo_polls >= MAX_LIFO_POLLS_PER_TICK {
-                        core.lifo_enabled = false;
-                    }
-
+            let (step, fallback) = match self.sched.next_action(WorkView::shared(true, false)) {
+                Action::PollSharedLocal(gate) | Action::PollThreadLocal(gate) => {
                     let handle = self.state.handle();
-                    let task = handle.shared.owned.assert_owner(task);
-                    let schedule_latency_context = task
-                        .get_scheduled_at()
-                        .prepare(handle.shared.schedule_latency_start);
-                    let task_schedule_latency =
-                        core.stats.start_lifo_poll(schedule_latency_context);
+                    match handle.shared.preempt.admit_ready(gate, task) {
+                        Ok((task, turn)) => {
+                            lifo_polls += 1;
+                            if lifo_polls >= MAX_LIFO_POLLS_PER_TICK {
+                                core.lifo_enabled = false;
+                            }
+                            preempt::slot::set_local_work(
+                                core.has_tasks() || !self.state.cx.defer.is_empty(),
+                            );
 
-                    *self.state.cx.core.borrow_mut() = Some(core);
+                            let task = handle.shared.owned.assert_owner(task);
+                            let schedule_latency_context = task
+                                .get_scheduled_at()
+                                .prepare(handle.shared.schedule_latency_start);
+                            let task_schedule_latency =
+                                core.stats.start_lifo_poll(schedule_latency_context);
 
-                    self.state
-                        .poll_ready_turn(turn, task, task_schedule_latency)
+                            *self.state.cx.core.borrow_mut() = Some(core);
+
+                            self.state
+                                .poll_ready_turn(turn, task, task_schedule_latency)
+                        }
+                        Err(()) => {
+                            handle.notify_parked_local();
+                            self.state.cx.reset_lifo_enabled(&mut core);
+                            return ControlFlow::Continue(core);
+                        }
+                    }
                 }
                 other => {
                     drop(other);
@@ -412,50 +421,54 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
         }
     }
 
-    fn run_ready_task(
-        &mut self,
+    fn run_ready_gate<'d>(
+        state: &mut RunnerState<'cx>,
+        gate: TokioReadyGate<'d, 'cx, 'w, 'slot, coop::Budget, Arc<Handle>>,
         task: Notified,
-        mut core: Box<Core>,
-    ) -> ControlFlow<(), Box<Core>> {
-        self.sync_local_work(&core);
-        let prev_suspended = self.driver.suspended_len();
-
-        let outcome = match self.driver.next_turn(true) {
-            Turn::Ready(turn) => {
-                let handle = self.state.handle();
+        core: Box<Core>,
+    ) -> TurnOutcome {
+        let handle = state.handle();
+        match handle.shared.preempt.admit_ready(gate, task) {
+            Ok((task, turn)) => {
+                preempt::slot::set_local_work(core.has_tasks() || !state.cx.defer.is_empty());
                 let task = handle.shared.owned.assert_owner(task);
                 let schedule_latency_context = task
                     .get_scheduled_at()
                     .prepare(handle.shared.schedule_latency_start);
                 let task_schedule_latency =
-                    prepare_poll_frame(self.state.cx, core, schedule_latency_context, false);
-                self.state.budget = coop::Budget::preempt_initial();
-                let (step, fallback) =
-                    self.state
-                        .poll_ready_turn(turn, task, task_schedule_latency);
+                    prepare_poll_frame(state.cx, core, schedule_latency_context, false);
+                state.budget = coop::Budget::preempt_initial();
+                let (step, fallback) = state.poll_ready_turn(turn, task, task_schedule_latency);
                 TurnOutcome::Polled(step, fallback)
             }
-            Turn::Resume(turn) => {
-                core.run_queue
-                    .push_back_or_overflow(task, self.state.handle(), &mut core.stats);
+            Err(()) => {
+                handle.notify_parked_local();
+                TurnOutcome::Idle(core)
+            }
+        }
+    }
+
+    fn run_next_preempted(&mut self, core: Box<Core>) -> ControlFlow<(), Box<Core>> {
+        let prev_suspended = self.sched.suspended_len();
+
+        let outcome = match self.sched.next_action(WorkView::IDLE) {
+            Action::Resume { turn, wake_sibling } => {
                 TurnOutcome::Resumed(self.state.poll_resume_turn(
                     core,
                     turn,
                     prev_suspended.saturating_sub(1),
+                    wake_sibling,
                 ))
             }
-            Turn::Demoted(turn) => {
-                core.run_queue
-                    .push_back_or_overflow(task, self.state.handle(), &mut core.stats);
+            Action::PollDemoted(turn) => {
                 let (step, fallback) = self.state.poll_demoted_turn(core, turn);
                 TurnOutcome::Polled(step, fallback)
             }
-            Turn::ExternalDemoted(_) => {
+            Action::PollExternalDemoted(_) => {
                 unreachable!("multi_thread does not use external demoted turns")
             }
-            Turn::Idle => {
-                core.run_queue
-                    .push_back_or_overflow(task, self.state.handle(), &mut core.stats);
+            other => {
+                drop(other);
                 TurnOutcome::Idle(core)
             }
         };
@@ -463,27 +476,22 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
         self.finish_turn(outcome)
     }
 
-    fn run_next_preempted(&mut self, core: Box<Core>) -> ControlFlow<(), Box<Core>> {
-        self.sync_local_work(&core);
-        let prev_suspended = self.driver.suspended_len();
-
-        let outcome = match self.driver.next_turn(false) {
-            Turn::Resume(turn) => TurnOutcome::Resumed(self.state.poll_resume_turn(
-                core,
-                turn,
-                prev_suspended.saturating_sub(1),
-            )),
-            Turn::Demoted(turn) => {
-                let (step, fallback) = self.state.poll_demoted_turn(core, turn);
-                TurnOutcome::Polled(step, fallback)
+    fn park_worker(&mut self, core: Box<Core>) -> Box<Core> {
+        if !self.state.cx.defer.is_empty() {
+            self.sched.on_idle();
+            self.sched.slot().set_local_work(true);
+            return self.state.cx.park_yield(core);
+        }
+        match self.sched.next_action(WorkView::IDLE) {
+            Action::Park(park_guard) => {
+                let cx = self.state.cx;
+                park_guard.park_local(move || cx.park(core))
             }
-            Turn::ExternalDemoted(_) => {
-                unreachable!("multi_thread does not use external demoted turns")
+            other => {
+                drop(other);
+                core
             }
-            Turn::Ready(_) | Turn::Idle => TurnOutcome::Idle(core),
-        };
-
-        self.finish_turn(outcome)
+        }
     }
 
     fn run_loop(mut self, mut core: Box<Core>) -> ControlFlow<()> {
@@ -495,7 +503,7 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
             self.sync_local_work(&core);
 
             if core.is_traced {
-                self.driver.on_idle();
+                self.sched.on_idle();
                 core = self.handle().trace_core(core);
             }
 
@@ -516,72 +524,111 @@ impl<'cx, 'w, 'slot> PreemptRunner<'cx, 'w, 'slot> {
             };
 
             if core.is_shutdown || core.is_traced {
-                self.driver.on_idle();
+                self.sched.on_idle();
                 continue;
             }
 
-            if self.should_handoff_to_suspended(&core) || !self.driver.can_poll_ready() {
-                core = self.run_next_preempted(core)?;
-                continue;
-            }
+            let has_local_or_inject = core.has_tasks() || !self.worker().inject().is_empty();
+            let prev_suspended = self.sched.suspended_len();
+            let view = WorkView::shared(has_local_or_inject, !has_local_or_inject);
 
-            if let Some(task) = core.next_task(self.worker()) {
-                core = self.run_ready_task(task, core)?;
-                continue;
-            }
-
-            core.stats.end_processing_scheduled_tasks();
-
-            if let Some(task) = core.steal_work(self.worker()) {
-                core.stats.start_processing_scheduled_tasks();
-                core = self.run_ready_task(task, core)?;
-            } else if self.has_preempted() {
-                if core.is_searching {
-                    core.is_searching = false;
-                    if self.handle().shared.idle.transition_worker_from_searching() {
-                        self.handle().notify_if_work_pending();
+            let step = match self.sched.next_action(view) {
+                Action::PollSharedLocal(gate) | Action::PollThreadLocal(gate) => {
+                    if let Some(task) = core.next_task(self.state.worker()) {
+                        LoopStep::Turn(Self::run_ready_gate(&mut self.state, gate, task, core))
+                    } else {
+                        drop(gate);
+                        LoopStep::Turn(TurnOutcome::Idle(core))
                     }
                 }
-
-                if !just_polled_driver {
-                    core = self.state.cx.park_yield(core);
-                    self.on_driver_yield(&core);
-                    core.maintenance(self.worker());
+                Action::StealRemote(gate) => {
+                    core.stats.end_processing_scheduled_tasks();
+                    if let Some(task) = core.steal_work(self.state.worker()) {
+                        core.stats.start_processing_scheduled_tasks();
+                        LoopStep::Turn(Self::run_ready_gate(&mut self.state, gate, task, core))
+                    } else {
+                        drop(gate);
+                        LoopStep::StealMiss(core)
+                    }
                 }
-                core.stats.start_processing_scheduled_tasks();
-
-                if core.is_shutdown || core.is_traced {
-                    self.driver.on_idle();
-                    continue;
+                Action::Resume { turn, wake_sibling } => {
+                    LoopStep::Turn(TurnOutcome::Resumed(self.state.poll_resume_turn(
+                        core,
+                        turn,
+                        prev_suspended.saturating_sub(1),
+                        wake_sibling,
+                    )))
                 }
-
-                if self.state.has_ready_work(&core)
-                    && !self.should_handoff_to_suspended(&core)
-                    && self.driver.can_poll_ready()
-                {
-                    continue;
+                Action::PollDemoted(turn) => {
+                    let (step, fallback) = self.state.poll_demoted_turn(core, turn);
+                    LoopStep::Turn(TurnOutcome::Polled(step, fallback))
                 }
+                Action::PollExternalDemoted(_) => {
+                    unreachable!("multi_thread does not use external demoted turns")
+                }
+                Action::Park(park_guard) => {
+                    core.stats.end_processing_scheduled_tasks();
+                    if !self.state.cx.defer.is_empty() {
+                        drop(park_guard);
+                        LoopStep::ParkYield(core)
+                    } else {
+                        let cx = self.state.cx;
+                        LoopStep::Parked(park_guard.park_local(move || cx.park(core)))
+                    }
+                }
+            };
 
-                core = self.run_next_preempted(core)?;
-            } else {
-                self.driver.on_idle();
-                self.driver
-                    .slot()
-                    .set_local_work(!self.state.cx.defer.is_empty());
-                core = if !self.state.cx.defer.is_empty() {
-                    self.state.cx.park_yield(core)
-                } else {
-                    self.state.cx.park(core)
-                };
-                core.stats.start_processing_scheduled_tasks();
+            match step {
+                LoopStep::Turn(outcome) => {
+                    core = self.finish_turn(outcome)?;
+                }
+                LoopStep::StealMiss(mut c) => {
+                    if self.has_preempted() {
+                        if c.is_searching {
+                            c.is_searching = false;
+                            if self.handle().shared.idle.transition_worker_from_searching() {
+                                self.handle().notify_if_work_pending();
+                            }
+                        }
+                        if !just_polled_driver {
+                            c = self.state.cx.park_yield(c);
+                            self.on_driver_yield(&c);
+                            c.maintenance(self.worker());
+                        }
+                        c.stats.start_processing_scheduled_tasks();
+                        if c.is_shutdown || c.is_traced {
+                            self.sched.on_idle();
+                            core = c;
+                            continue;
+                        }
+                        if self.state.has_ready_work(&c) && self.sched.allows_ready() {
+                            core = c;
+                            continue;
+                        }
+                        core = self.run_next_preempted(c)?;
+                    } else {
+                        core = self.park_worker(c);
+                        core.stats.start_processing_scheduled_tasks();
+                    }
+                }
+                LoopStep::ParkYield(c) => {
+                    self.sched.on_idle();
+                    self.sched.slot().set_local_work(true);
+                    core = self.state.cx.park_yield(c);
+                    core.stats.start_processing_scheduled_tasks();
+                }
+                LoopStep::Parked(c) => {
+                    core = c;
+                    core.stats.start_processing_scheduled_tasks();
+                }
             }
         }
 
         // Drain any remaining hard-suspended tasks with `cx.core` installed
         // before shutting down `core`.
-        self.driver.on_idle();
+        self.sched.on_idle();
         *self.state.cx.core.borrow_mut() = Some(core);
-        drop(self.driver);
+        drop(self.sched);
         let core = self.state.cx.core.borrow_mut().take();
         self.state.set_suspended_metrics(0);
 
@@ -667,14 +714,14 @@ impl Context {
                 #[cfg(feature = "preempt-hard")]
                 self.worker.handle.shared.worker_metrics[idx].inc_hard_preempt_fallback_count();
             },
-            |driver| {
+            |sched| {
                 let _reset = ResetRunnerGuard(self);
                 #[cfg(feature = "preempt-hard")]
                 if let Some(token) = startup.take() {
                     token.notify_ready();
                 }
                 let core = core_guard.take();
-                let _ = PreemptRunner::new(self, driver).run_loop(core);
+                let _ = PreemptRunner::new(self, sched).run_loop(core);
             },
         );
 

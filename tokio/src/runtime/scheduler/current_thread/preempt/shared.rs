@@ -4,6 +4,7 @@ use crate::loom::sync::Arc;
 use crate::runtime::metrics::ScheduleLatencyInstant;
 use crate::runtime::preempt::{is_io_or_time_enabled, PreemptHost};
 use crate::runtime::task::Schedule;
+use preempt::monitor::WorkDemand;
 
 use std::sync::atomic::Ordering::Acquire;
 
@@ -64,11 +65,17 @@ impl Handle {
 }
 
 impl PreemptHost for Arc<Handle> {
-    fn has_global_work(&self) -> bool {
-        !self.shared.inject.is_empty()
-            || self.shared.worker_metrics.queue_depth() > 0
-            || self.shared.preempt.has_demoted()
-            || self.shared.woken.load(Acquire)
-            || (is_io_or_time_enabled(&self.driver) && !self.shared.parked.load(Acquire))
+    fn global_work_demand(&self) -> WorkDemand {
+        let queued = self
+            .shared
+            .inject
+            .len()
+            .saturating_add(self.shared.worker_metrics.queue_depth())
+            .saturating_add(self.shared.preempt.demoted_len());
+        let urgent = usize::from(
+            self.shared.woken.load(Acquire)
+                || (is_io_or_time_enabled(&self.driver) && !self.shared.parked.load(Acquire)),
+        );
+        WorkDemand { queued, urgent }
     }
 }

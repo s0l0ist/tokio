@@ -3,7 +3,7 @@
 //! Exposes Tokio's [`PreemptionConfig`] alongside the user-facing types from
 //! `preempt` and `preempt-sched` ([`ClockMode`], [`Schedule`], [`Monitor`],
 //! [`WorkerSnapshot`], [`PreemptAction`], [`slot`], [`SlotRegistry`],
-//! [`DemotionBudget`], and hard-mode `defer`, `StackConfig`, `PcFilter`).
+//! [`PacerConfig`], and hard-mode `defer`, `StackConfig`, `PcFilter`).
 //! Everything in this module is gated behind `--cfg tokio_unstable` and the
 //! `preempt` Cargo feature and compiles to zero overhead when disabled.
 //!
@@ -24,7 +24,7 @@ cfg_preempt_hard! {
     pub use preempt::worker::PreemptSignal;
     pub use preempt::worker::{CodeAddr, CodeRange, PcFilter, StackConfig, StackSize};
 }
-pub use preempt_sched::pacer::{DemotionBudget, DEFAULT_SUSPENDED_CAP};
+pub use preempt_sched::pacer::{PacerConfig, DEFAULT_SUSPENDED_CAP};
 
 pub(crate) mod config;
 pub(crate) mod demoted;
@@ -35,8 +35,10 @@ cfg_preempt_fair! {
 #[cfg(all(test, tokio_unstable, feature = "preempt-hard", not(loom)))]
 mod tests;
 
+#[cfg(feature = "rt-multi-thread")]
+pub(crate) use demoted::TokioReadyGate;
 pub(crate) use demoted::{
-    TokioDemotedTurn, TokioExternalDemotedTurn, TokioReadyTurn, TokioResumeTurn, TokioTurnDriver,
+    TokioDemotedTurn, TokioExternalDemotedTurn, TokioReadyTurn, TokioResumeTurn, TokioWorkerSched,
 };
 pub(crate) use host::{
     is_io_or_time_enabled, record_poll_step_metrics, PreemptHost, PreemptRuntime,

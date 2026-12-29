@@ -1,6 +1,6 @@
 use super::super::{Context, Core, Shared};
 
-use preempt::worker::{LostWorkerGuard, WorkerHandoff};
+use preempt_sched::driver::{HandoffGuard, LostHandoffGuard};
 
 #[cfg(any(feature = "preempt-fair", feature = "preempt-hard"))]
 use std::cell::Cell;
@@ -18,16 +18,16 @@ enum HandoffSlot {
     /// This worker owns its `Core` and shared per-worker preemption slots.
     Attached,
     /// `block_in_place` temporarily published `Core` for a replacement worker;
-    /// `WorkerHandoff` keeps preemption deferred, `Sysmon` parked, and the
-    /// worker's slot exempted until reclaimed or abandoned.
-    HandedOff(WorkerHandoff),
+    /// `HandoffGuard` keeps preemption deferred, `Sysmon` and `Cluster`
+    /// detached, and the worker's slot exempted until reclaimed or abandoned.
+    HandedOff(HandoffGuard),
     /// `block_in_place` reclaimed `Core`; `PreemptRunner::finish_poll` must
-    /// call `TurnDriver::reclaim_handoff` before resuming normal turns.
+    /// call `WorkerSched::resync_after_handoff` before resuming normal turns.
     Reclaimed,
-    /// A replacement worker permanently claimed `Core`; `LostWorkerGuard`
-    /// keeps this exiting thread deferred, slot-exempted, and parked in
-    /// `Sysmon` until `run_preempt` finishes unwinding.
-    Lost(#[allow(dead_code)] LostWorkerGuard),
+    /// A replacement worker permanently claimed `Core`; `LostHandoffGuard`
+    /// keeps this exiting thread deferred, slot-exempted, and detached in
+    /// `Sysmon` and `Cluster` until `run_preempt` finishes unwinding.
+    Lost(#[allow(dead_code)] LostHandoffGuard),
 }
 
 /// Thread-local preemption state stored inside `multi_thread::worker::Context`.
@@ -62,10 +62,10 @@ impl ContextPreempt {
         self.suspended_depth.set(depth);
     }
 
-    /// Begins a [`WorkerHandoff`] (deferring hard preemption, parking `Sysmon`,
-    /// exempting the slot, clearing `local_work`/`has_suspended`, and detaching
-    /// any `FairWorker` floor) immediately before `block_in_place` publishes
-    /// `Core` for a replacement thread sharing `worker_index`.
+    /// Begins a [`HandoffGuard`] (deferring hard preemption, detaching `Sysmon`
+    /// and `Cluster`, exempting the slot, clearing `local_work`/`has_suspended`,
+    /// and detaching any `FairWorker` floor) immediately before `block_in_place`
+    /// publishes `Core` for a replacement thread sharing `worker_index`.
     pub(in super::super) fn before_core_handoff(&self, shared: &Shared, worker_index: usize) {
         let handoff = shared.preempt.begin_handoff(
             #[cfg(feature = "preempt-fair")]
@@ -85,7 +85,7 @@ impl ContextPreempt {
     }
 
     /// Restores local-work publication and `suspended_queue_depth` and releases
-    /// [`WorkerHandoff`] when `block_in_place` reclaims `Core` (while
+    /// [`HandoffGuard`] when `block_in_place` reclaims `Core` (while
     /// `block_in_place`'s outer `defer::scope` still protects `Reset::drop`).
     pub(in super::super) fn on_core_reclaimed(
         &self,
@@ -113,7 +113,7 @@ impl ContextPreempt {
                 .set_suspended_queue_depth(self.suspended_depth.get());
             #[cfg(not(feature = "preempt-hard"))]
             let _ = (shared, worker_index);
-            handoff.reclaim();
+            handoff.reclaim_detached();
         }
     }
 

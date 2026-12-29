@@ -6,10 +6,6 @@ use crate::runtime::scheduler::multi_thread::Shared;
 use std::fmt;
 use std::sync::atomic::Ordering::{self, SeqCst};
 
-cfg_preempt! {
-    mod preempt;
-}
-
 pub(super) struct Idle {
     /// Tracks both the number of searching workers and the number of unparked
     /// workers.

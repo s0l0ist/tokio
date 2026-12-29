@@ -1,5 +1,5 @@
 //! Feature-unified demoted-queue state bridging Tokio's [`Notified<S>`] into
-//! `preempt-sched`'s concrete [`TurnDriver`] (`Fair` WFQ with automatic
+//! `preempt-sched`'s concrete [`WorkerSched`] (`Fair` WFQ with automatic
 //! overflow workers under `feature = "preempt-fair"`, or `Fifo` otherwise).
 
 use super::host::{PreemptHost, PreemptRuntime, WorkerEnterError};
@@ -8,9 +8,10 @@ use crate::runtime::metrics::ScheduleLatencyInstant;
 use crate::runtime::task::{LocalNotified, Notified, Schedule};
 
 #[cfg(feature = "rt-multi-thread")]
-use preempt::worker::WorkerHandoff;
+use preempt_sched::driver::HandoffGuard;
 use preempt_sched::driver::{
-    DemotedSource, DemotedTurn, ExternalDemotedTurn, PollStep, ReadyTurn, ResumeTurn, TurnDriver,
+    DemotedSource, DemotedTurn, ExternalDemotedTurn, PollDisposition, PollStep, ReadyGate,
+    ReadyTurn, ResumeTurn, WorkerSched,
 };
 
 use std::time::Duration;
@@ -24,10 +25,13 @@ pub(crate) trait TokioDemotedFor: Schedule {
         Self: 'a;
 }
 
-/// Concrete per-worker [`TurnDriver`] type used by both `current_thread` and
+/// Concrete per-worker [`WorkerSched`] type used by both `current_thread` and
 /// `multi_thread` schedulers.
-pub(crate) type TokioTurnDriver<'env, 'w, 'slot, R, S> =
-    TurnDriver<'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
+pub(crate) type TokioWorkerSched<'env, 'w, 'slot, R, S> =
+    WorkerSched<'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
+
+pub(crate) type TokioReadyGate<'d, 'env, 'w, 'slot, R, S> =
+    ReadyGate<'d, 'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
 
 pub(crate) type TokioReadyTurn<'d, 'env, 'w, 'slot, R, S> =
     ReadyTurn<'d, 'env, 'w, 'slot, R, TokioMode, <S as TokioDemotedFor>::Source<'w>>;
@@ -46,8 +50,8 @@ cfg_preempt_fair! {
     use crate::loom::sync::Arc;
 
     use preempt::monitor::ClockMode;
-    use preempt_sched::driver::Fair;
-    use preempt_sched::mlfq::MlfqConfig;
+    use preempt_sched::driver::{Admit, Fair};
+    use preempt_sched::mlfq::{MlfqConfig, MlfqScore};
     use preempt_sched::wfq::{FairConfig, FairScheduler, FairWorker};
 
     use std::marker::PhantomData;
@@ -145,7 +149,7 @@ cfg_preempt_fair! {
         pub(crate) fn begin_handoff(
             &self,
             fair_worker_index: Option<usize>,
-        ) -> Option<WorkerHandoff> {
+        ) -> Option<HandoffGuard> {
             if !self.enabled {
                 return None;
             }
@@ -157,9 +161,9 @@ cfg_preempt_fair! {
         #[inline]
         pub(crate) fn fair_worker_index<R>(
             &self,
-            driver: &TokioTurnDriver<'_, '_, '_, R, H>,
+            sched: &TokioWorkerSched<'_, '_, '_, R, H>,
         ) -> Option<usize> {
-            driver.fair_worker().worker_index()
+            sched.fair_worker().worker_index()
         }
 
         #[inline]
@@ -187,13 +191,37 @@ cfg_preempt_fair! {
         }
 
         #[inline]
+        pub(crate) fn admit_ready<'d, 'env, 'w, 'slot, R: 'env>(
+            &self,
+            gate: TokioReadyGate<'d, 'env, 'w, 'slot, R, H>,
+            task: Notified<H>,
+        ) -> Result<(Notified<H>, TokioReadyTurn<'d, 'env, 'w, 'slot, R, H>), ()> {
+            let group = task.group().cloned();
+            let demoted_mlfq;
+            let mlfq = if task.is_cpu_bound() {
+                demoted_mlfq = MlfqScore::new();
+                demoted_mlfq.mark(MlfqConfig::default());
+                Some(&demoted_mlfq)
+            } else {
+                None
+            };
+            match gate.admit(ErasedNotified::from_notified(task), mlfq, group.as_ref()) {
+                Admit::Run { task, turn } => {
+                    // SAFETY: `task` was constructed from `Notified<H>` above.
+                    Ok((unsafe { task.into_notified() }, turn))
+                }
+                Admit::Diverted => Err(()),
+            }
+        }
+
+        #[inline]
         pub(crate) fn poll_ready_or_soft<'env, R: 'env>(
             &self,
             turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
             f: impl FnOnce() -> R + 'env,
-            is_demoted: impl FnOnce(&R, bool) -> bool,
+            classify: impl FnOnce(&R, bool) -> PollDisposition,
         ) -> (PollStep<R>, Option<WorkerEnterError>) {
-            turn.poll_group_classified_or_soft(None, f, is_demoted)
+            turn.poll_group_classified_or_soft(None, f, classify)
         }
 
         #[inline]
@@ -202,13 +230,13 @@ cfg_preempt_fair! {
             turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
             task: LocalNotified<H>,
             f: impl FnOnce(LocalNotified<H>) -> R + 'env,
-            is_demoted: impl FnOnce(&R, bool) -> bool,
+            classify: impl FnOnce(&R, bool) -> PollDisposition,
         ) -> (PollStep<R>, Option<WorkerEnterError>)
         where
             H: 'env,
         {
             let group = task.group().cloned();
-            turn.poll_group_classified_or_soft(group.as_ref(), move || f(task), is_demoted)
+            turn.poll_group_classified_or_soft(group.as_ref(), move || f(task), classify)
         }
 
         #[inline]
@@ -227,6 +255,7 @@ cfg_preempt_fair! {
 }
 
 cfg_not_preempt_fair! {
+    use preempt_sched::cluster::Cluster;
     use preempt_sched::driver::Fifo;
     use preempt_sched::queue::FairQueue;
 
@@ -269,18 +298,25 @@ cfg_not_preempt_fair! {
 
     pub(crate) struct DemotedState<S: Schedule> {
         queue: InjectFairQueue<S>,
+        cluster: Cluster,
     }
 
     impl<S: Schedule> DemotedState<S> {
         pub(super) fn new(_slot_capacity: usize, _slice: Duration) -> Self {
             Self {
                 queue: InjectFairQueue(crate::runtime::scheduler::Inject::new()),
+                cluster: Cluster::new(),
             }
         }
 
         #[inline]
         pub(super) fn queue(&self) -> &InjectFairQueue<S> {
             &self.queue
+        }
+
+        #[inline]
+        pub(super) fn cluster(&self) -> &Cluster {
+            &self.cluster
         }
     }
 
@@ -313,11 +349,23 @@ cfg_not_preempt_fair! {
 
         #[cfg(feature = "rt-multi-thread")]
         #[inline]
-        pub(crate) fn begin_handoff(&self) -> Option<WorkerHandoff> {
+        pub(crate) fn begin_handoff(&self) -> Option<HandoffGuard> {
             if !self.enabled {
                 return None;
             }
-            Some(self.host.get()?.begin_handoff())
+            Some(HandoffGuard::from_host(
+                self.host.get()?,
+                Some(&self.demoted.cluster),
+            ))
+        }
+
+        #[inline]
+        pub(crate) fn admit_ready<'d, 'env, 'w, 'slot, R: 'env>(
+            &self,
+            gate: TokioReadyGate<'d, 'env, 'w, 'slot, R, H>,
+            task: Notified<H>,
+        ) -> Result<(Notified<H>, TokioReadyTurn<'d, 'env, 'w, 'slot, R, H>), ()> {
+            Ok((task, gate.into_turn()))
         }
 
         #[inline]
@@ -333,9 +381,9 @@ cfg_not_preempt_fair! {
             &self,
             turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
             f: impl FnOnce() -> R + 'env,
-            is_demoted: impl FnOnce(&R, bool) -> bool,
+            classify: impl FnOnce(&R, bool) -> PollDisposition,
         ) -> (PollStep<R>, Option<WorkerEnterError>) {
-            turn.poll_classified_or_soft(f, is_demoted)
+            turn.poll_classified_or_soft(f, classify)
         }
 
         #[inline]
@@ -344,12 +392,12 @@ cfg_not_preempt_fair! {
             turn: TokioReadyTurn<'_, 'env, '_, '_, R, H>,
             task: LocalNotified<H>,
             f: impl FnOnce(LocalNotified<H>) -> R + 'env,
-            is_demoted: impl FnOnce(&R, bool) -> bool,
+            classify: impl FnOnce(&R, bool) -> PollDisposition,
         ) -> (PollStep<R>, Option<WorkerEnterError>)
         where
             H: 'env,
         {
-            turn.poll_classified_or_soft(move || f(task), is_demoted)
+            turn.poll_classified_or_soft(move || f(task), classify)
         }
 
         #[inline]
