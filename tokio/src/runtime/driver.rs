@@ -95,6 +95,11 @@ impl Handle {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn has_driver(&self) -> bool {
+        self.has_io_driver() || self.has_time_driver()
+    }
+
     cfg_io_driver! {
         #[track_caller]
         pub(crate) fn io(&self) -> &crate::runtime::io::Handle {
@@ -218,6 +223,13 @@ cfg_io_driver! {
             }
         }
     }
+
+    impl Handle {
+        #[allow(dead_code)]
+        fn has_io_driver(&self) -> bool {
+            self.io.as_ref().is_some()
+        }
+    }
 }
 
 cfg_not_io_driver! {
@@ -247,6 +259,13 @@ cfg_not_io_driver! {
 
         /// This is not a "real" driver, so it is not considered enabled.
         pub(crate) fn is_enabled(&self) -> bool {
+            false
+        }
+    }
+
+    impl Handle {
+        #[allow(dead_code)]
+        fn has_io_driver(&self) -> bool {
             false
         }
     }
@@ -363,6 +382,13 @@ cfg_time! {
             }
         }
     }
+
+    impl Handle {
+        #[allow(dead_code)]
+        fn has_time_driver(&self) -> bool {
+            self.time.is_some()
+        }
+    }
 }
 
 cfg_not_time! {
@@ -382,6 +408,13 @@ cfg_not_time! {
         _clock: &Clock,
     ) -> (TimeDriver, TimeHandle) {
         (io_stack, ())
+    }
+
+    impl Handle {
+        #[allow(dead_code)]
+        fn has_time_driver(&self) -> bool {
+            false
+        }
     }
 }
 

@@ -37,7 +37,10 @@ impl Handle {
         let mut local = self.shared.steal_all();
         let injection = &self.shared.inject;
 
-        let traces = trace_multi_thread(owned, &mut local, injection)
+        let mut extra = Vec::new();
+        self.shared.preempt.drain_fair_ready(&mut extra);
+
+        let traces = trace_multi_thread(owned, &mut local, injection, extra)
             .into_iter()
             .map(|(id, trace)| dump::Task::new(id, trace))
             .collect();

@@ -7,6 +7,7 @@ license = "MIT"
 
 [features]
 test-util = ["tokio/test-util"]
+preempt = ["tokio/preempt"]
 
 [dependencies]
 tokio = { version = "1.5.0", path = "../tokio", features = ["full"] }
@@ -110,6 +111,12 @@ harness = false
 name = "net_accept"
 path = "net_accept.rs"
 harness = false
+
+[[bench]]
+name = "preempt_latency"
+path = "preempt_latency.rs"
+harness = false
+required-features = ["preempt"]
 
 [lints]
 workspace = true

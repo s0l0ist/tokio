@@ -21,7 +21,13 @@ pub(crate) use park::{Parker, Unparker};
 pub(crate) mod queue;
 
 mod worker;
+pub(crate) use worker::preempt::{current_worker_index as preempt_worker_index, PreemptPool};
 pub(crate) use worker::{Context, Launch, Shared};
+
+cfg_preempt! {
+    pub(crate) use worker::preempt::PreemptTaskSlot;
+    pub use worker::preempt::{FairGroup, PreemptStats};
+}
 
 cfg_taskdump! {
     mod trace;

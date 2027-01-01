@@ -218,6 +218,10 @@ where
                     return PollFuture::Complete;
                 }
 
+                self.core()
+                    .scheduler
+                    .on_preempt_poll_end(self.trailer().preempt());
+
                 let transition_res = self.state().transition_to_idle();
                 if let TransitionToIdle::Cancelled = transition_res {
                     // The transition to idle failed because the task was

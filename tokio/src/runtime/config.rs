@@ -66,4 +66,6 @@ pub(crate) struct Config {
     /// from polling the I/O driver to polling its own tasks (requires
     /// `tokio_unstable`).
     pub(crate) enable_eager_driver_handoff: bool,
+
+    pub(crate) preempt: crate::runtime::builder::PreemptConfigSlot,
 }

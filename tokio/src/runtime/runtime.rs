@@ -100,6 +100,10 @@ pub struct Runtime {
     /// Handle to runtime, also contains driver handles
     handle: Handle,
 
+    /// Preemptive worker pool handle, used to signal shutdown
+    #[cfg(feature = "rt-multi-thread")]
+    preempt_pool: crate::runtime::scheduler::multi_thread::PreemptPool,
+
     /// Blocking pool handle, used to signal shutdown
     blocking_pool: BlockingPool,
 }
@@ -136,8 +140,18 @@ impl Runtime {
         Runtime {
             scheduler,
             handle,
+            #[cfg(feature = "rt-multi-thread")]
+            preempt_pool: crate::runtime::scheduler::multi_thread::PreemptPool::none(),
             blocking_pool,
         }
+    }
+
+    #[cfg(feature = "rt-multi-thread")]
+    pub(super) fn set_preempt_pool(
+        &mut self,
+        preempt_pool: crate::runtime::scheduler::multi_thread::PreemptPool,
+    ) {
+        self.preempt_pool = preempt_pool;
     }
 
     /// Creates a new runtime instance with default configuration values.
@@ -456,6 +470,8 @@ impl Runtime {
     pub fn shutdown_timeout(mut self, duration: Duration) {
         // Wakeup and shutdown all the worker threads
         self.handle.inner.shutdown();
+        #[cfg(feature = "rt-multi-thread")]
+        let duration = self.preempt_pool.shutdown_timeout(duration);
         self.blocking_pool.shutdown(Some(duration));
     }
 
@@ -498,6 +514,49 @@ impl Runtime {
     /// is performing.
     pub fn metrics(&self) -> crate::runtime::RuntimeMetrics {
         self.handle.metrics()
+    }
+}
+
+cfg_preempt! {
+    impl Runtime {
+        /// Returns live preemption statistics when preemption is enabled on
+        /// this runtime.
+        ///
+        /// Returns `None` if preemption was not enabled via
+        /// [`Builder::enable_preempt`].
+        ///
+        /// **Note**: This is an [unstable API][unstable]. The public API of
+        /// this method may break in 1.x releases. See [the documentation on
+        /// unstable features][unstable] for details.
+        ///
+        /// [unstable]: crate#unstable-features
+        /// [`Builder::enable_preempt`]: crate::runtime::Builder::enable_preempt
+        pub fn preempt_stats(&self) -> Option<crate::runtime::PreemptStats> {
+            self.handle.preempt_stats()
+        }
+
+        /// Creates a weighted fair scheduling group (`weight` in `1..=10_000`)
+        /// when preemption is enabled on this multi-threaded runtime.
+        ///
+        /// Returns `None` if preemption was not enabled via
+        /// [`Builder::enable_preempt`]. Higher weights receive proportionally
+        /// more CPU share under contention.
+        ///
+        /// **Note**: This is an [unstable API][unstable]. The public API of
+        /// this method may break in 1.x releases. See [the documentation on
+        /// unstable features][unstable] for details.
+        ///
+        /// [unstable]: crate#unstable-features
+        /// [`Builder::enable_preempt`]: crate::runtime::Builder::enable_preempt
+        ///
+        /// # Panics
+        ///
+        /// Panics if preemption is enabled and `weight` is `0` or greater than
+        /// `10_000`.
+        #[track_caller]
+        pub fn create_fair_group(&self, weight: u32) -> Option<crate::runtime::FairGroup> {
+            self.handle.create_fair_group(weight)
+        }
     }
 }
 

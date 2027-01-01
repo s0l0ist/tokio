@@ -1,5 +1,9 @@
 #![cfg_attr(loom, allow(unused_imports))]
 
+mod preempt;
+pub(crate) use self::preempt::PreemptConfigSlot;
+use self::preempt::PreemptBuilder;
+
 use crate::runtime::handle::Handle;
 use crate::runtime::{
     blocking, driver, Callback, HistogramBuilder, Runtime, TaskCallback, TimerFlavor,
@@ -159,6 +163,8 @@ pub struct Builder {
 
     /// When true, the blocking pool uses the sharded queue implementation.
     pub(super) sharded_blocking_queue: bool,
+
+    preempt: PreemptBuilder,
 }
 
 cfg_unstable! {
@@ -373,6 +379,7 @@ impl Builder {
             enable_eager_driver_handoff: false,
 
             sharded_blocking_queue: sharded_blocking_queue_default(),
+            preempt: PreemptBuilder::new(),
         }
     }
 
@@ -1805,6 +1812,7 @@ impl Builder {
                 track_task_schedule_latency: self.track_task_schedule_latency,
                 metrics_schedule_latency_histogram: self
                     .metrics_schedule_latency_histogram_builder(),
+                preempt: PreemptConfigSlot::none(),
             },
             local_tid,
             self.name.clone(),
@@ -2188,11 +2196,26 @@ cfg_rt_multi_thread! {
 
             let worker_threads = self.worker_threads.unwrap_or_else(num_cpus);
 
+            let preempt_config = self.preempt.build_config(
+                worker_threads,
+                self.timer_flavor,
+                &self.thread_name,
+                self.thread_stack_size,
+                &self.after_start,
+                &self.before_stop,
+            )?;
+
             let (driver, driver_handle) = driver::Driver::new(self.get_cfg())?;
 
             // Create the blocking pool
+            let (blocking_thread_cap, scheduler_threads) = PreemptBuilder::blocking_pool_sizing(
+                self.max_blocking_threads,
+                worker_threads,
+                &preempt_config,
+            );
+
             let blocking_pool =
-                blocking::create_blocking_pool(self, self.max_blocking_threads + worker_threads, worker_threads);
+                blocking::create_blocking_pool(self, blocking_thread_cap, scheduler_threads);
             let blocking_spawner = blocking_pool.spawner().clone();
 
             // Generate a rng seed for this runtime.
@@ -2224,18 +2247,20 @@ cfg_rt_multi_thread! {
                     metrics_poll_count_histogram: self.metrics_poll_count_histogram_builder(),
                     track_task_schedule_latency: self.track_task_schedule_latency,
                     metrics_schedule_latency_histogram: self.metrics_schedule_latency_histogram_builder(),
+                    preempt: preempt_config,
                 },
                 self.timer_flavor,
                 self.name.clone(),
             );
 
             let handle = Handle { inner: scheduler::Handle::MultiThread(handle) };
-            let runtime =
+            let mut runtime =
                 Runtime::from_parts(Scheduler::MultiThread(scheduler), handle.clone(), blocking_pool);
 
             // Spawn the thread pool workers
             let _enter = handle.enter();
-            launch.launch()?;
+            let preempt_pool = launch.launch()?;
+            runtime.set_preempt_pool(preempt_pool);
 
             Ok(runtime)
         }
@@ -2266,6 +2291,8 @@ impl fmt::Debug for Builder {
                 "enable_eager_driver_handoff",
                 &self.enable_eager_driver_handoff,
             );
+
+        self.preempt.debug_fields(&mut debug);
 
         if self.name.is_none() {
             debug.finish_non_exhaustive()

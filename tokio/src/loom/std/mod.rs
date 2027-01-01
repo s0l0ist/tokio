@@ -5,6 +5,7 @@ mod atomic_u32;
 mod atomic_u64;
 mod atomic_usize;
 mod barrier;
+pub(crate) mod defer;
 mod mutex;
 #[cfg(all(feature = "parking_lot", not(miri)))]
 mod parking_lot;
@@ -55,18 +56,37 @@ pub(crate) mod sync {
     #[cfg(all(feature = "parking_lot", not(miri)))]
     #[allow(unused_imports)]
     pub(crate) use crate::loom::std::parking_lot::{
-        Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, WaitTimeoutResult,
+        Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, WaitTimeoutResult,
     };
 
     #[cfg(not(all(feature = "parking_lot", not(miri))))]
     #[allow(unused_imports)]
-    pub(crate) use std::sync::{Condvar, MutexGuard, RwLockReadGuard, WaitTimeoutResult};
+    pub(crate) use std::sync::WaitTimeoutResult;
+
+    #[cfg(all(
+        not(all(feature = "parking_lot", not(miri))),
+        not(all(tokio_unstable, any(unix, windows), feature = "preempt", not(loom)))
+    ))]
+    #[allow(unused_imports)]
+    pub(crate) use std::sync::Condvar;
+
+    #[cfg(all(
+        not(all(feature = "parking_lot", not(miri))),
+        tokio_unstable,
+        any(unix, windows),
+        feature = "preempt",
+        not(loom)
+    ))]
+    #[allow(unused_imports)]
+    pub(crate) use ::preempt::sync::Condvar;
 
     #[cfg(not(all(feature = "parking_lot", not(miri))))]
-    pub(crate) use crate::loom::std::mutex::Mutex;
+    #[allow(unused_imports)]
+    pub(crate) use crate::loom::std::mutex::{Mutex, MutexGuard};
 
     #[cfg(not(all(feature = "parking_lot", not(miri))))]
-    pub(crate) use crate::loom::std::rwlock::RwLock;
+    #[allow(unused_imports)]
+    pub(crate) use crate::loom::std::rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     pub(crate) mod atomic {
         pub(crate) use crate::loom::std::atomic_u16::AtomicU16;
@@ -78,6 +98,8 @@ pub(crate) mod sync {
     }
 
     pub(crate) use super::barrier::Barrier;
+    #[allow(unused_imports)]
+    pub(crate) use super::defer;
 }
 
 pub(crate) mod sys {

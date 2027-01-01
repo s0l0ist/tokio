@@ -2,7 +2,9 @@ use super::Shared;
 
 impl Shared {
     pub(crate) fn injection_queue_depth(&self) -> usize {
-        self.inject.len()
+        self.inject
+            .len()
+            .saturating_add(self.preempt.fair_queue_depth())
     }
 }
 

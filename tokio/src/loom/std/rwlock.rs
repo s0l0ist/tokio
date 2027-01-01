@@ -1,7 +1,14 @@
-use std::sync::{self, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+#[cfg(all(tokio_unstable, any(unix, windows), feature = "preempt", not(loom)))]
+use preempt::sync;
+#[cfg(not(all(tokio_unstable, any(unix, windows), feature = "preempt", not(loom))))]
+use std::sync;
 
-/// Adapter for `std::sync::RwLock` that removes the poisoning aspects
-/// from its api.
+use sync::{PoisonError, TryLockError};
+
+pub(crate) use sync::{RwLockReadGuard, RwLockWriteGuard};
+
+/// Adapter for `std::sync::RwLock` (or `preempt::sync::RwLock` when preemption
+/// is enabled) that removes poisoning from its API.
 #[derive(Debug)]
 pub(crate) struct RwLock<T: ?Sized>(sync::RwLock<T>);
 
@@ -14,10 +21,7 @@ impl<T> RwLock<T> {
 
     #[inline]
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
-        match self.0.read() {
-            Ok(guard) => guard,
-            Err(p_err) => p_err.into_inner(),
-        }
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[inline]
@@ -31,10 +35,7 @@ impl<T> RwLock<T> {
 
     #[inline]
     pub(crate) fn write(&self) -> RwLockWriteGuard<'_, T> {
-        match self.0.write() {
-            Ok(guard) => guard,
-            Err(p_err) => p_err.into_inner(),
-        }
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[inline]

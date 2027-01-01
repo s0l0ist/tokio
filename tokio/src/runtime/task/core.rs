@@ -20,6 +20,7 @@ use crate::future::Future;
 use crate::loom::cell::UnsafeCell;
 use crate::runtime::context;
 use crate::runtime::metrics::ScheduleLatencyInstant;
+use crate::runtime::task::preempt::PreemptTaskMeta;
 use crate::runtime::task::raw::{self, Vtable};
 use crate::runtime::task::state::State;
 use crate::runtime::task::{Id, Schedule, TaskHarnessScheduleHooks};
@@ -208,6 +209,8 @@ pub(super) struct Trailer {
     /// Optional hooks needed in the harness.
     #[cfg_attr(not(tokio_unstable), allow(dead_code))] //TODO: remove when hooks are stabilized
     pub(super) hooks: TaskHarnessScheduleHooks,
+    /// Per-task preemptive scheduling metadata (zero-sized when disabled).
+    pub(super) preempt: PreemptTaskMeta,
 }
 
 generate_addr_of_methods! {
@@ -257,7 +260,7 @@ impl<T: Future, S: Schedule> Cell<T, S> {
         let tracing_id = future.id();
         let vtable = raw::vtable::<T, S>();
         let result = Box::new(Cell {
-            trailer: Trailer::new(scheduler.hooks()),
+            trailer: Trailer::new(scheduler.hooks(), scheduler.preempt_meta()),
             header: new_header(
                 state,
                 vtable,
@@ -557,12 +560,18 @@ impl Header {
 }
 
 impl Trailer {
-    fn new(hooks: TaskHarnessScheduleHooks) -> Self {
+    fn new(hooks: TaskHarnessScheduleHooks, preempt: PreemptTaskMeta) -> Self {
         Trailer {
             waker: UnsafeCell::new(None),
             owned: linked_list::Pointers::new(),
             hooks,
+            preempt,
         }
+    }
+
+    #[inline]
+    pub(super) fn preempt(&self) -> &PreemptTaskMeta {
+        &self.preempt
     }
 
     pub(super) unsafe fn set_waker(&self, waker: Option<Waker>) -> Option<Waker> {

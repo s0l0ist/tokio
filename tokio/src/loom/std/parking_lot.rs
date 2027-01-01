@@ -3,10 +3,12 @@
 //!
 //! This can be extended to additional types/methods as required.
 
+use super::defer;
+
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
-use std::sync::{LockResult, TryLockError};
+use std::sync::LockResult;
 use std::time::Duration;
 
 // All types in this file are marked with PhantomData to ensure that
@@ -30,19 +32,19 @@ pub(crate) struct Condvar(PhantomData<std::sync::Condvar>, parking_lot::Condvar)
 #[derive(Debug)]
 pub(crate) struct MutexGuard<'a, T: ?Sized>(
     PhantomData<std::sync::MutexGuard<'a, T>>,
-    parking_lot::MutexGuard<'a, T>,
+    defer::LockGuard<parking_lot::MutexGuard<'a, T>>,
 );
 
 #[derive(Debug)]
 pub(crate) struct RwLockReadGuard<'a, T: ?Sized>(
     PhantomData<std::sync::RwLockReadGuard<'a, T>>,
-    parking_lot::RwLockReadGuard<'a, T>,
+    defer::LockGuard<parking_lot::RwLockReadGuard<'a, T>>,
 );
 
 #[derive(Debug)]
 pub(crate) struct RwLockWriteGuard<'a, T: ?Sized>(
     PhantomData<std::sync::RwLockWriteGuard<'a, T>>,
-    parking_lot::RwLockWriteGuard<'a, T>,
+    defer::LockGuard<parking_lot::RwLockWriteGuard<'a, T>>,
 );
 
 impl<T> Mutex<T> {
@@ -59,14 +61,12 @@ impl<T> Mutex<T> {
 
     #[inline]
     pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
-        MutexGuard(PhantomData, self.1.lock())
+        MutexGuard(PhantomData, defer::lock(|| self.1.lock()))
     }
 
     #[inline]
     pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        self.1
-            .try_lock()
-            .map(|guard| MutexGuard(PhantomData, guard))
+        defer::try_lock(|| self.1.try_lock()).map(|guard| MutexGuard(PhantomData, guard))
     }
 
     #[inline]
@@ -97,23 +97,19 @@ impl<T> RwLock<T> {
     }
 
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
-        RwLockReadGuard(PhantomData, self.1.read())
+        RwLockReadGuard(PhantomData, defer::lock(|| self.1.read()))
     }
 
     pub(crate) fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
-        self.1
-            .try_read()
-            .map(|guard| RwLockReadGuard(PhantomData, guard))
+        defer::try_lock(|| self.1.try_read()).map(|guard| RwLockReadGuard(PhantomData, guard))
     }
 
     pub(crate) fn write(&self) -> RwLockWriteGuard<'_, T> {
-        RwLockWriteGuard(PhantomData, self.1.write())
+        RwLockWriteGuard(PhantomData, defer::lock(|| self.1.write()))
     }
 
     pub(crate) fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
-        self.1
-            .try_write()
-            .map(|guard| RwLockWriteGuard(PhantomData, guard))
+        defer::try_lock(|| self.1.try_write()).map(|guard| RwLockWriteGuard(PhantomData, guard))
     }
 }
 
@@ -145,31 +141,28 @@ impl Condvar {
 
     #[inline]
     pub(crate) fn notify_one(&self) {
-        self.1.notify_one();
+        defer::scope(|| self.1.notify_one());
     }
 
     #[inline]
     pub(crate) fn notify_all(&self) {
-        self.1.notify_all();
+        defer::scope(|| self.1.notify_all());
     }
 
     #[inline]
-    pub(crate) fn wait<'a, T>(
-        &self,
-        mut guard: MutexGuard<'a, T>,
-    ) -> LockResult<MutexGuard<'a, T>> {
-        self.1.wait(&mut guard.1);
-        Ok(guard)
+    pub(crate) fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
+        let (inner, ()) = defer::with_inner_mut(guard.1, |g| self.1.wait(g));
+        Ok(MutexGuard(PhantomData, inner))
     }
 
     #[inline]
     pub(crate) fn wait_timeout<'a, T>(
         &self,
-        mut guard: MutexGuard<'a, T>,
+        guard: MutexGuard<'a, T>,
         timeout: Duration,
     ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
-        let wtr = self.1.wait_for(&mut guard.1, timeout);
-        Ok((guard, wtr))
+        let (inner, wtr) = defer::with_inner_mut(guard.1, |g| self.1.wait_for(g, timeout));
+        Ok((MutexGuard(PhantomData, inner), wtr))
     }
 
     // Note: Additional methods `wait_timeout_ms`, `wait_timeout_until`,

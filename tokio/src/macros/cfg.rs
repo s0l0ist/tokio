@@ -779,3 +779,25 @@ macro_rules! cfg_not_schedule_latency {
         )*
     }
 }
+
+macro_rules! cfg_preempt {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(tokio_unstable, any(unix, windows), feature = "preempt", not(loom)))]
+            #[cfg_attr(
+                docsrs,
+                doc(cfg(all(tokio_unstable, any(unix, windows), feature = "preempt")))
+            )]
+            $item
+        )*
+    };
+}
+
+macro_rules! cfg_not_preempt {
+    ($($item:item)*) => {
+        $(
+            #[cfg(not(all(tokio_unstable, any(unix, windows), feature = "preempt", not(loom))))]
+            $item
+        )*
+    };
+}

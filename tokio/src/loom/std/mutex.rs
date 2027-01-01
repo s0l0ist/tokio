@@ -1,7 +1,14 @@
-use std::sync::{self, MutexGuard, TryLockError};
+#[cfg(all(tokio_unstable, any(unix, windows), feature = "preempt", not(loom)))]
+use preempt::sync;
+#[cfg(not(all(tokio_unstable, any(unix, windows), feature = "preempt", not(loom))))]
+use std::sync;
 
-/// Adapter for `std::Mutex` that removes the poisoning aspects
-/// from its API.
+use sync::{PoisonError, TryLockError};
+
+pub(crate) use sync::MutexGuard;
+
+/// Adapter for `std::sync::Mutex` (or `preempt::sync::Mutex` when preemption is
+/// enabled) that removes poisoning from its API.
 #[derive(Debug)]
 pub(crate) struct Mutex<T: ?Sized>(sync::Mutex<T>);
 
@@ -19,10 +26,7 @@ impl<T> Mutex<T> {
 
     #[inline]
     pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
-        match self.0.lock() {
-            Ok(guard) => guard,
-            Err(p_err) => p_err.into_inner(),
-        }
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[inline]

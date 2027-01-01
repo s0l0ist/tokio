@@ -360,6 +360,8 @@
 //! - `schedule-latency`: Allows measurement of task scheduling latencies.
 //! - `io-uring`: Enables `io-uring` (Linux only).
 //! - `taskdump`: Enables `taskdump` (Linux only).
+//! - `preempt`: Enables experimental preemptive scheduling and weighted fair
+//!   groups (Unix and Windows only).
 //!
 //! Likewise, this flag enables access to unstable APIs.
 //!
@@ -569,6 +571,9 @@ linux, on `aarch64`, `x86`, `x86_64` and `s390x`."
     not(all(target_pointer_width = "64", target_has_atomic = "64"))
 ))]
 compile_error!("The `schedule-latency` feature is only currently supported on 64-bit targets.");
+
+#[cfg(all(tokio_unstable, feature = "preempt", not(doc), not(any(unix, windows))))]
+compile_error!("The `preempt` feature is only currently supported on Unix and Windows.");
 
 // Includes re-exports used by macros.
 //

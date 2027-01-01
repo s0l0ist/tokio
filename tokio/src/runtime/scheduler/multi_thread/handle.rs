@@ -122,6 +122,14 @@ impl task::Schedule for Arc<Handle> {
     fn yield_now(&self, task: Notified<Self>) {
         self.schedule_task(task, true);
     }
+
+    fn preempt_meta(&self) -> task::PreemptTaskMeta {
+        self.shared.preempt.new_task_meta()
+    }
+
+    fn on_preempt_poll_end(&self, meta: &task::PreemptTaskMeta) {
+        self.shared.preempt.record_poll_end(meta);
+    }
 }
 
 impl Handle {
@@ -137,5 +145,18 @@ impl Handle {
 impl fmt::Debug for Handle {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("multi_thread::Handle { ... }").finish()
+    }
+}
+
+cfg_preempt! {
+    impl Handle {
+        pub(crate) fn preempt_stats(&self) -> Option<crate::runtime::PreemptStats> {
+            self.shared.preempt.stats()
+        }
+
+        #[track_caller]
+        pub(crate) fn create_fair_group(self: &Arc<Self>, weight: u32) -> Option<super::FairGroup> {
+            self.shared.preempt.create_group(self.clone(), weight)
+        }
     }
 }

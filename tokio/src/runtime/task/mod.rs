@@ -182,6 +182,9 @@ mod core;
 use self::core::Cell;
 use self::core::Header;
 
+mod preempt;
+pub(crate) use self::preempt::PreemptTaskMeta;
+
 mod error;
 pub use self::error::JoinError;
 
@@ -252,6 +255,24 @@ impl<S> Notified<S> {
         // when polling the task, which can only happen after it's scheduled.
         unsafe {
             self.0.header().set_scheduled_at(scheduled_at);
+        }
+    }
+}
+
+cfg_preempt! {
+    impl<S> Notified<S> {
+        pub(crate) fn get_scheduled_at(&self) -> ScheduleLatencyInstant {
+            self.0.header().get_scheduled_at()
+        }
+
+        pub(crate) fn preempt_meta(&self) -> &PreemptTaskMeta {
+            self.0.raw.trailer().preempt()
+        }
+    }
+
+    impl<S: 'static> LocalNotified<S> {
+        pub(crate) fn preempt_meta(&self) -> &PreemptTaskMeta {
+            self.task.raw.trailer().preempt()
         }
     }
 }
@@ -327,6 +348,17 @@ pub(crate) trait Schedule: Sync + Sized + 'static {
     fn unhandled_panic(&self) {
         // By default, do nothing. This maintains the 1.0 behavior.
     }
+
+    /// Captures per-task preemptive scheduling metadata (inherited tenant
+    /// group and recent CPU usage) when a new task is allocated.
+    fn preempt_meta(&self) -> PreemptTaskMeta {
+        PreemptTaskMeta::new()
+    }
+
+    /// Charges active coarse ticks and preemptions after a `Poll::Pending`
+    /// turn so immediate reschedules (such as cooperative yields) observe the
+    /// task's updated multi-class tier.
+    fn on_preempt_poll_end(&self, _meta: &PreemptTaskMeta) {}
 }
 
 cfg_rt! {

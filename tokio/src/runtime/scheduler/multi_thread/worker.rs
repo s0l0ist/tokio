@@ -82,6 +82,15 @@ use std::time::{Duration, Instant};
 
 mod metrics;
 
+cfg_preempt! {
+    pub(super) mod preempt;
+}
+
+cfg_not_preempt! {
+    #[path = "worker/preempt_mock.rs"]
+    pub(super) mod preempt;
+}
+
 cfg_taskdump! {
     mod taskdump;
 }
@@ -217,6 +226,8 @@ pub(crate) struct Shared {
     /// investigations. This does nothing (empty struct, no drop impl) unless
     /// the `tokio_internal_mt_counters` `cfg` flag is set.
     _counters: Counters,
+
+    pub(super) preempt: preempt::PreemptSlot,
 }
 
 /// Data synchronized by the scheduler mutex
@@ -278,7 +289,7 @@ pub(super) fn create(
     driver_handle: driver::Handle,
     blocking_spawner: blocking::Spawner,
     seed_generator: RngSeedGenerator,
-    config: Config,
+    mut config: Config,
     timer_flavor: TimerFlavor,
     name: Option<String>,
 ) -> (Arc<Handle>, Launch) {
@@ -319,6 +330,7 @@ pub(super) fn create(
 
     let (idle, idle_synced) = Idle::new(size);
     let schedule_latency_start = config.track_task_schedule_latency.then(Instant::now);
+    let preempt = preempt::PreemptSlot::new(config.preempt.take());
 
     let remotes_len = remotes.len();
     let handle = Arc::new(Handle {
@@ -341,6 +353,7 @@ pub(super) fn create(
             worker_metrics: worker_metrics.into_boxed_slice(),
             schedule_latency_start,
             _counters: Counters,
+            preempt,
         },
         driver: driver_handle,
         blocking_spawner,
@@ -368,6 +381,10 @@ pub(crate) fn block_in_place<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
 {
+    if preempt::is_active_worker() {
+        return preempt::block_in_place(f);
+    }
+
     // Try to steal the worker core back
     struct Reset {
         take_core: bool,
@@ -512,7 +529,17 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
 }
 
 impl Launch {
-    pub(crate) fn launch(self) -> io::Result<()> {
+    pub(crate) fn launch(self) -> io::Result<preempt::PreemptPool> {
+        if let Some(handle) = self.0.first().map(|w| w.handle.clone()) {
+            if handle.shared.preempt.is_enabled() {
+                return handle.shared.preempt.launch(self.0, &handle);
+            }
+        }
+
+        self.launch_blocking().map(|()| preempt::PreemptPool::none())
+    }
+
+    fn launch_blocking(self) -> io::Result<()> {
         let rt = runtime::Handle::current();
 
         for worker in &self.0 {
@@ -1203,6 +1230,10 @@ impl Core {
         self.lifo_slot.is_some() || self.run_queue.has_tasks()
     }
 
+    fn has_work_or_traced(&self, worker: &Worker) -> bool {
+        self.has_tasks() || self.is_traced || worker.handle.shared.preempt.has_fair_work()
+    }
+
     fn should_notify_others(&self) -> bool {
         // If there are tasks available to steal, but this worker is not
         // looking for tasks to steal, notify another worker.
@@ -1217,7 +1248,7 @@ impl Core {
     /// Returns true if the transition happened, false if there is work to do first.
     fn transition_to_parked(&mut self, worker: &Worker) -> bool {
         // Workers should not park if they have work to do or are about to be traced
-        if self.has_tasks() || self.is_traced {
+        if self.has_work_or_traced(worker) {
             return false;
         }
 
@@ -1244,10 +1275,11 @@ impl Core {
 
     /// Returns `true` if the transition happened.
     fn transition_from_parked(&mut self, worker: &Worker) -> bool {
-        // If a task is in the lifo slot/run queue, then we must unpark regardless of
-        // being notified. Same when woken to be traced: a dump unparks worker
-        // threads without going through `Idle`, so the worker does it here.
-        if self.has_tasks() || self.is_traced {
+        // If a task is in the lifo slot/run queue/fair queue, then we must
+        // unpark regardless of being notified. Same when woken to be traced: a
+        // dump unparks worker threads without going through `Idle`, so the
+        // worker does it here.
+        if self.has_work_or_traced(worker) {
             // When a worker wakes, it should only transition to the "searching"
             // state when the wake originates from another worker *or* a new task
             // is pushed. We do *not* want the worker to transition to "searching"
@@ -1346,6 +1378,11 @@ impl Handle {
             ));
         }
 
+        let task = match self.shared.preempt.try_schedule(self, task) {
+            Ok(()) => return,
+            Err(task) => task,
+        };
+
         with_current(|maybe_cx| {
             if let Some(cx) = maybe_cx {
                 // Make sure the task is part of the **current** scheduler.
@@ -1438,6 +1475,7 @@ impl Handle {
 
     pub(super) fn close(&self) {
         if self.shared.inject.close() {
+            self.shared.preempt.close_fair();
             self.notify_all();
         }
     }
@@ -1477,7 +1515,7 @@ impl Handle {
             }
         }
 
-        if !self.shared.inject.is_empty() {
+        if !self.shared.inject.is_empty() || self.shared.preempt.has_fair_work() {
             self.notify_parked_local();
         }
     }
@@ -1517,6 +1555,8 @@ impl Handle {
         while let Some(task) = self.next_remote_task() {
             drop(task);
         }
+
+        self.shared.preempt.drain_fair();
     }
 
     fn ptr_eq(&self, other: &Handle) -> bool {

@@ -57,6 +57,14 @@ pub(crate) mod sync {
         }
     }
 
+    pub(crate) mod defer {
+        #[inline]
+        #[allow(dead_code)]
+        pub(crate) fn scope<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+    }
+
     pub(crate) use loom::sync::*;
 }
 

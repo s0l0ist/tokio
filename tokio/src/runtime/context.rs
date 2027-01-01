@@ -166,7 +166,22 @@ cfg_rt! {
     }
 
     pub(crate) fn worker_index() -> Option<usize> {
-        with_scheduler(|ctx| ctx.and_then(|c| c.worker_index()))
+        CONTEXT
+            .try_with(|c| {
+                if !matches!(c.runtime.get(), EnterRuntime::Entered { .. }) {
+                    return None;
+                }
+                if let Some(index) = c.scheduler.with(|ctx| ctx.and_then(|s| s.worker_index())) {
+                    return Some(index);
+                }
+                #[cfg(feature = "rt-multi-thread")]
+                {
+                    scheduler::multi_thread::preempt_worker_index()
+                }
+                #[cfg(not(feature = "rt-multi-thread"))]
+                None
+            })
+            .unwrap_or(None)
     }
 
     #[track_caller]

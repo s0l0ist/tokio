@@ -49,15 +49,17 @@ impl RngSeedGenerator {
 
     /// Returns the next seed in the sequence.
     pub(crate) fn next_seed(&self) -> RngSeed {
-        let mut rng = self
-            .state
-            .lock()
-            .expect("RNG seed generator is internally corrupt");
+        crate::loom::sync::defer::scope(|| {
+            let mut rng = self
+                .state
+                .lock()
+                .expect("RNG seed generator is internally corrupt");
 
-        let s = rng.fastrand();
-        let r = rng.fastrand();
+            let s = rng.fastrand();
+            let r = rng.fastrand();
 
-        RngSeed::from_pair(s, r)
+            RngSeed::from_pair(s, r)
+        })
     }
 
     /// Directly creates a generator using the next seed.

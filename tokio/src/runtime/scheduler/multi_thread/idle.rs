@@ -154,6 +154,18 @@ impl Idle {
         lock.idle.sleepers.contains(&worker_id)
     }
 
+    /// Returns `true` if no workers are currently parked.
+    #[allow(dead_code)]
+    pub(super) fn is_all_unparked(&self) -> bool {
+        State::load(&self.state, Ordering::Acquire).num_unparked() >= self.num_workers
+    }
+
+    /// Returns `true` if all workers are currently parked.
+    #[allow(dead_code)]
+    pub(super) fn is_all_parked(&self) -> bool {
+        State::load(&self.state, Ordering::Acquire).num_unparked() == 0
+    }
+
     fn notify_should_wakeup(&self) -> bool {
         // This must be a `SeqCst` RMW rather than a load: it is what makes
         // the caller's preceding inject-queue push visible to a parking

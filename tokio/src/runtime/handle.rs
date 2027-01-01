@@ -517,6 +517,57 @@ impl Handle {
     }
 }
 
+cfg_preempt! {
+    impl Handle {
+        /// Returns live preemption statistics when preemption is enabled on
+        /// this runtime.
+        ///
+        /// Returns `None` if preemption was not enabled via
+        /// [`Builder::enable_preempt`].
+        ///
+        /// **Note**: This is an [unstable API][unstable]. The public API of
+        /// this method may break in 1.x releases. See [the documentation on
+        /// unstable features][unstable] for details.
+        ///
+        /// [unstable]: crate#unstable-features
+        /// [`Builder::enable_preempt`]: crate::runtime::Builder::enable_preempt
+        pub fn preempt_stats(&self) -> Option<crate::runtime::PreemptStats> {
+            match &self.inner {
+                #[cfg(feature = "rt-multi-thread")]
+                scheduler::Handle::MultiThread(handle) => handle.preempt_stats(),
+                _ => None,
+            }
+        }
+
+        /// Creates a weighted fair scheduling group (`weight` in `1..=10_000`)
+        /// when preemption is enabled on this runtime.
+        ///
+        /// Returns `None` if preemption was not enabled via
+        /// [`Builder::enable_preempt`]. Higher weights receive proportionally
+        /// more CPU share under contention.
+        ///
+        /// **Note**: This is an [unstable API][unstable]. The public API of
+        /// this method may break in 1.x releases. See [the documentation on
+        /// unstable features][unstable] for details.
+        ///
+        /// [unstable]: crate#unstable-features
+        /// [`Builder::enable_preempt`]: crate::runtime::Builder::enable_preempt
+        ///
+        /// # Panics
+        ///
+        /// Panics if preemption is enabled and `weight` is `0` or greater than
+        /// `10_000`.
+        #[track_caller]
+        pub fn create_fair_group(&self, weight: u32) -> Option<crate::runtime::FairGroup> {
+            match &self.inner {
+                #[cfg(feature = "rt-multi-thread")]
+                scheduler::Handle::MultiThread(handle) => handle.create_fair_group(weight),
+                _ => None,
+            }
+        }
+    }
+}
+
 impl std::panic::UnwindSafe for Handle {}
 
 impl std::panic::RefUnwindSafe for Handle {}

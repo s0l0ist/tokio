@@ -411,8 +411,9 @@ cfg_rt_multi_thread! {
         owned: &OwnedTasks<Arc<multi_thread::Handle>>,
         local: &mut multi_thread::queue::Local<Arc<multi_thread::Handle>>,
         injection: &InjectQueue<Arc<multi_thread::Handle>>,
+        extra: Vec<Notified<Arc<multi_thread::Handle>>>,
     ) -> Vec<(Id, Trace)> {
-        let mut dequeued = Vec::new();
+        let mut dequeued = extra;
 
         // clear the local queue
         while let Some(notified) = local.pop() {

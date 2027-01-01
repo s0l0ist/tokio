@@ -81,7 +81,9 @@ impl WorkerMetrics {
     }
 
     pub(crate) fn set_thread_id(&self, thread_id: ThreadId) {
-        *self.thread_id.lock().unwrap() = Some(thread_id);
+        crate::loom::sync::defer::scope(|| {
+            *self.thread_id.lock().unwrap() = Some(thread_id);
+        });
     }
 
     cfg_metrics_variant! {
@@ -116,7 +118,7 @@ impl WorkerMetrics {
         }
 
         pub(crate) fn thread_id(&self) -> Option<ThreadId> {
-            *self.thread_id.lock().unwrap()
+            crate::loom::sync::defer::scope(|| *self.thread_id.lock().unwrap())
         }
     }
 }
